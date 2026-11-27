@@ -103,9 +103,9 @@ jobs:
           chmod 600 "$RUNNER_TEMP/key"
           pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
           rc=0
-          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$THRESHOLD" "$DRY_RUN" <<'CLEAN' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$THRESHOLD" "$DRY_RUN" "$PRUNE" <<'CLEAN' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
           set -euo pipefail
-          THRESHOLD="$1"; DRY="$2"
+          THRESHOLD="$1"; DRY="$2"; PRUNE="${3:-0}"
           [ -n "$THRESHOLD" ] || { echo "bad threshold arg"; exit 2; }
           pct()   { df --output=pcent  / | awk 'NR==2 {gsub(/%/,""); print $1}'; }
           avail() { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
