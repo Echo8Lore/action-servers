@@ -64,7 +64,7 @@ jobs:
   clean-disk:
     needs: load-inventory
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -195,6 +195,18 @@ jobs:
               priv journalctl --vacuum-size=200M >/dev/null 2>&1 || true
               priv apt-get clean >/dev/null 2>&1 || true
             fi
+
+            # /tmp entries untouched for 3+ days: regenerable scratch. Age-gated so a
+            # live job's recent files are never touched; systemd-private-* (live
+            # user sessions) excluded by name.
+            CNT=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -print 2>/dev/null | wc -l)
+            if [ "$CNT" -gt 0 ]; then
+              SZ=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1)
+              echo "tmp >3d: ${CNT} entry(ies), ${SZ}"
+              if [ "$DRY" != "1" ]; then
+                priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -exec rm -rf -- {} + 2>/dev/null || true
+              fi
+            fi
           else
             echo "no root/passwordless sudo: system caches skipped"
           fi
@@ -205,6 +217,11 @@ jobs:
           if [ "$after_pct" -ge "$THRESHOLD" ]; then
             echo "still at or over threshold -- top-level consumers:"
             priv du -x -d1 / 2>/dev/null | sort -rn | head -10
+            echo "-- drill-down of the three biggest --"
+            for d in $(priv du -x -d1 / 2>/dev/null | sort -rn | sed -n '2,4p' | cut -f2); do
+              echo "[$d]"
+              priv du -x -d2 "$d" 2>/dev/null | sort -rn | head -8
+            done
             echo "runner dirs found: ${RUNNER_DIRS:-none}"
             exit 1
           fi
