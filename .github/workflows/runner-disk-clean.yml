@@ -216,12 +216,33 @@ jobs:
           echo "after: ${after_pct}% used, $(( freed / 1024 / 1024 )) MB freed"
           if [ "$after_pct" -ge "$THRESHOLD" ]; then
             echo "still at or over threshold -- top-level consumers:"
-            priv du -x -d1 / 2>/dev/null | sort -rn | head -10
+            priv du -x -d1 / 2>/dev/null | sort -rn | head -10 || true
             echo "-- drill-down of the three biggest --"
             for d in $(priv du -x -d1 / 2>/dev/null | sort -rn | sed -n '2,4p' | cut -f2); do
               echo "[$d]"
-              priv du -x -d2 "$d" 2>/dev/null | sort -rn | head -8
+              priv du -x -d2 "$d" 2>/dev/null | sort -rn | head -12 || true
             done
+            # Containerd image inventory (read-only): /var/lib/containerd is often the
+            # real consumer on ex-devops boxes. Lists namespaces, images and the
+            # running containers so the operator can rule on pruning (OPS-267).
+            if [ -d /var/lib/containerd ]; then
+              echo "-- containerd inventory (read-only) --"
+              priv du -sh /var/lib/containerd 2>/dev/null || true
+              for c in crictl ctr docker; do
+                command -v "$c" >/dev/null 2>&1 || continue
+                case "$c" in
+                  crictl) echo "images:"; priv crictl images 2>/dev/null || true; echo "containers:"; priv crictl ps -a 2>/dev/null || true ;;
+                  ctr)    echo "namespaces:"; priv ctr namespaces ls 2>/dev/null || true
+                          priv ctr namespaces list -q 2>/dev/null | while IFS= read -r ns; do
+                            echo "[$ns]"; priv ctr -n "$ns" images ls 2>/dev/null | head -15 || true
+                          done ;;
+                  docker) echo "images:"; priv docker images 2>/dev/null || true; echo "containers:"; priv docker ps -a 2>/dev/null || true ;;
+                esac
+              done
+            fi
+            # /tmp big entries the earlier age-gated clean cannot explain.
+            echo "-- /tmp contents (all, sorted) --"
+            priv du -sh /tmp/* 2>/dev/null | sort -h | tail -10 || true
             echo "runner dirs found: ${RUNNER_DIRS:-none}"
             exit 1
           fi
