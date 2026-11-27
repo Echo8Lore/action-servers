@@ -41,6 +41,10 @@ on:
         description: 'Report what would be freed, delete nothing'
         type: boolean
         default: false
+      prune_docker:
+        description: 'Also prune unused docker images + build cache (operator-gated, OPS-267)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -81,6 +85,7 @@ jobs:
           THRESHOLD: ${{ matrix.host.disk_threshold || 85 }}
           ONLY: ${{ inputs.only }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          PRUNE: ${{ inputs.prune_docker && '1' || '0' }}
           SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', matrix.host.ssh_secret_prefix)] }}
           SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', matrix.host.ssh_secret_prefix)] }}
           SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', matrix.host.ssh_secret_prefix)] }}
@@ -211,6 +216,19 @@ jobs:
             echo "no root/passwordless sudo: system caches skipped"
           fi
 
+          # Operator-gated docker prune (OPS-267 ruling, 2026-11-27: "do what you can
+          # to clean up"): only runs when prune_docker=true is dispatched. Everything
+          # in the store was verified unused (zero containers); all images rebuild.
+          if [ "$PRUNE" = "1" ] && { [ -n "$S" ] || [ "$(id -u)" = "0" ]; } && command -v docker >/dev/null 2>&1; then
+            echo "docker prune (operator-gated): system prune -af + builder prune -af"
+            if [ "$DRY" != "1" ]; then
+              priv docker system prune -af 2>&1 | tail -3 || true
+              priv docker builder prune -af 2>&1 | tail -3 || true
+            else
+              priv docker system df 2>/dev/null || true
+            fi
+          fi
+
           after_pct=$(pct); after_avail=$(avail)
           freed=$(( after_avail - before_avail ))
           echo "after: ${after_pct}% used, $(( freed / 1024 / 1024 )) MB freed"
@@ -243,6 +261,13 @@ jobs:
             # /tmp big entries the earlier age-gated clean cannot explain.
             echo "-- /tmp contents (all, sorted) --"
             priv du -sh /tmp/* 2>/dev/null | sort -h | tail -10 || true
+            # Phantom (df vs du) holder: deleted-but-open files.
+            echo "-- deleted-but-open files (the df/du gap) --"
+            if command -v lsof >/dev/null 2>&1; then
+              priv lsof +L1 2>/dev/null | head -12 || true
+            else
+              for p in /proc/[0-9]*; do ls -l "$p/fd" 2>/dev/null; done | grep '(deleted)' | head -12 || true
+            fi
             echo "runner dirs found: ${RUNNER_DIRS:-none}"
             exit 1
           fi
