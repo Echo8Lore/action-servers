@@ -1,0 +1,186 @@
+name: Runner Disk Clean
+
+# OPS-267: clears regenerable runner cruft on fleet hosts whose disk is at/over the
+# inventory threshold. Dispatched on demand (operator or EDI via gh); the Runner
+# Health Monitor's disk alert clears on its next run once usage drops below threshold.
+#
+# What it removes (regenerable only, nothing the runner cannot rebuild):
+#   - runner diagnostics logs (_diag/*.log) older than 3 days
+#   - tool-cache entries (_work/_tool/*) older than 14 days
+#   - Playwright browser installs (~/.cache/ms-playwright/*) older than 14 days
+#   - the npm (_cacache) and pip caches (fully regenerable)
+#   - journald + apt caches, only if the SSH user is root or has passwordless sudo
+# It NEVER touches: the actions-runner install, _work worktrees (live or stale --
+# re-cloning them costs more than it saves; a follow-up ticket decides that with the
+# du numbers this run prints), or anything outside the SSH user's home (or system
+# caches under the sudo guard).
+#
+# Runs on a GitHub-hosted runner and SSHes in with the same per-host secrets and
+# pinned host keys as runner-health.yml (OPS-33): <PREFIX>_VPS_HOST/_VPS_USERNAME/
+# _VPS_SSH_KEY per fleet/inventory.yml ssh_secret_prefix, key verified against
+# fleet/known_hosts. No agent ever holds an SSH key (OPS-28/33 preserved).
+#
+# Inputs:
+#   only    - clean just this host id (empty = every host; under-threshold legs no-op)
+#   dry_run - print what would be freed without deleting
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Clean only this host id (empty = all hosts)'
+        default: ''
+      dry_run:
+        description: 'Report what would be freed, delete nothing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-disk-clean
+  cancel-in-progress: false
+
+jobs:
+  load-inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      hosts: ${{ steps.hosts.outputs.hosts }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read hosts
+        id: hosts
+        run: echo "hosts=$(yq -o=json -I=0 '.hosts' fleet/inventory.yml)" >> "$GITHUB_OUTPUT"
+
+  clean-disk:
+    needs: load-inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJson(needs.load-inventory.outputs.hosts) }}
+    name: clean-disk (${{ matrix.host.id }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet
+
+      - name: Clean regenerable paths on ${{ matrix.host.id }}
+        env:
+          HOST_ID: ${{ matrix.host.id }}
+          THRESHOLD: ${{ matrix.host.disk_threshold || 85 }}
+          ONLY: ${{ inputs.only }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', matrix.host.ssh_secret_prefix)] }}
+          SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', matrix.host.ssh_secret_prefix)] }}
+          SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', matrix.host.ssh_secret_prefix)] }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ONLY" ] && [ "$ONLY" != "$HOST_ID" ]; then
+            echo "skipped: only=$ONLY"
+            exit 0
+          fi
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
+            echo "::error::${HOST_ID}: SSH secrets not configured"; exit 1
+          fi
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$THRESHOLD" "$DRY_RUN" <<'CLEAN' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -euo pipefail
+          THRESHOLD="$1"; DRY="$2"
+          [ -n "$THRESHOLD" ] || { echo "bad threshold arg"; exit 2; }
+          pct()    { df --output=pcent  / | awk 'NR==2 {gsub(/%/,""); print $1}'; }
+          avail()  { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
+          before_pct=$(pct); before_avail=$(avail)
+          echo "before: ${before_pct}% used (threshold ${THRESHOLD}%)"
+          if [ "$before_pct" -lt "$THRESHOLD" ]; then
+            echo "under threshold; nothing to do"
+            exit 0
+          fi
+
+          echo "--- breakdown (what is using the disk) ---"
+          find "$HOME" -maxdepth 3 \( -type d -name _work -o -type d -name _diag -o -type d -name _tool \) -print 2>/dev/null \
+            | while IFS= read -r d; do du -sh "$d" 2>/dev/null || true; done
+          find "$HOME" -maxdepth 4 -type d -name _work -print 2>/dev/null \
+            | while IFS= read -r w; do du -sh "$w"/*/* 2>/dev/null | sort -h | tail -8 || true; done
+          du -sh "$HOME/.npm" "$HOME/.cache/pip" "$HOME/.cache/ms-playwright" "$HOME/.cache/yarn" 2>/dev/null || true
+          df -h / | tail -1
+
+          echo "--- clean (regenerable paths only) ---"
+          [ "$DRY" = "1" ] && echo "[dry run: nothing is deleted]"
+
+          # Runner diagnostics logs older than 3 days.
+          find "$HOME" -maxdepth 4 -type d -name _diag -print 2>/dev/null \
+            | while IFS= read -r d; do
+                OLD=$(find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print 2>/dev/null | wc -l)
+                if [ "$OLD" -gt 0 ]; then
+                  SZ=$(find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1)
+                  echo "runner diag >3d: ${OLD} file(s), ${SZ} in $d"
+                  if [ "$DRY" != "1" ]; then
+                    find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -delete
+                  fi
+                fi
+              done
+
+          # Tool-cache and Playwright entries older than 14 days.
+          find "$HOME" -maxdepth 4 -type d \( -name _tool -o -path '*/.cache/ms-playwright' \) -print 2>/dev/null \
+            | while IFS= read -r t; do
+                for e in "$t"/*; do
+                  [ -e "$e" ] || continue
+                  if [ -n "$(find "$e" -maxdepth 0 -mtime +14 -print 2>/dev/null)" ]; then
+                    SZ=$(du -sh "$e" 2>/dev/null | cut -f1)
+                    echo "cache >14d: $e ($SZ)"
+                    if [ "$DRY" != "1" ]; then
+                      rm -rf -- "$e"
+                    fi
+                  fi
+                done
+              done
+
+          # npm and pip caches: fully regenerable.
+          for c in "$HOME/.npm/_cacache" "$HOME/.cache/pip" "$HOME/.cache/yarn"; do
+            if [ -e "$c" ]; then
+              SZ=$(du -sh "$c" 2>/dev/null | cut -f1)
+              echo "cache: $c ($SZ)"
+              if [ "$DRY" != "1" ]; then
+                rm -rf -- "$c"
+              fi
+            fi
+          done
+
+          # System caches only as root or with passwordless sudo.
+          if [ "$(id -u)" = "0" ] || sudo -n true 2>/dev/null; then
+            S=""; [ "$(id -u)" != "0" ] && S="sudo -n"
+            echo "system caches: journald vacuum to 200M, apt clean"
+            if [ "$DRY" != "1" ]; then
+              $S journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+              $S apt-get clean >/dev/null 2>&1 || true
+            fi
+          else
+            echo "no root/passwordless sudo: system caches skipped"
+          fi
+
+          after_pct=$(pct); after_avail=$(avail)
+          freed=$(( after_avail - before_avail ))
+          echo "after: ${after_pct}% used, $(( freed / 1024 / 1024 )) MB freed"
+          if [ "$after_pct" -ge "$THRESHOLD" ]; then
+            echo "still at or over threshold -- see the breakdown above for the next move"
+            exit 1
+          fi
+          exit 0
+          CLEAN
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          if [ "$krc" -eq 2 ]; then
+            echo "::error::${HOST_ID}: host key verification failed"; exit 1
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::${HOST_ID}: clean failed (exit ${rc})"; cat "$RUNNER_TEMP/ssh.err" >&2 || true; exit 1
+          fi
+          echo "${HOST_ID}: clean complete"

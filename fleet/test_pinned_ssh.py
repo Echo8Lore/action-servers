@@ -8,8 +8,9 @@ What they pin:
      the pinned options connect when fleet/known_hosts sits under a path containing a
      space, and a wrong pin is still refused as a host-key failure. ssh splits
      UserKnownHostsFile on spaces, so the value must carry its own quotes.
-  2. Every fleet SSH path uses the pinned options: runner-health.yml, runner-restart.yml
-     and fleet/collect-host.sh (which fleet-inventory.yml runs) call pinned_ssh_opts and
+  2. Every fleet SSH path uses the pinned options: runner-health.yml,
+     runner-restart.yml, runner-disk-clean.yml and fleet/collect-host.sh (which
+     fleet-inventory.yml runs) call pinned_ssh_opts and
      pinned_ssh_check, every ssh they run starts with "${PINNED_SSH_OPTS[@]}", and none
      of them (nor fleet-inventory.yml) carries accept-new, ssh-keyscan, its own
      StrictHostKeyChecking, or appleboy/ssh-action. collect-host.sh's behaviour with a
@@ -100,6 +101,7 @@ class FleetSshWiring(unittest.TestCase):
     CALLERS = {
         "runner-health.yml": WORKFLOWS / "runner-health.yml",
         "runner-restart.yml": WORKFLOWS / "runner-restart.yml",
+        "runner-disk-clean.yml": WORKFLOWS / "runner-disk-clean.yml",
         "collect-host.sh": HERE / "collect-host.sh",
     }
     FLEET_INVENTORY = WORKFLOWS / "fleet-inventory.yml"
