@@ -12,8 +12,15 @@ name: Runner Disk Clean
 #   - journald + apt caches, only if the SSH user is root or has passwordless sudo
 # It NEVER touches: the actions-runner install, _work worktrees (live or stale --
 # re-cloning them costs more than it saves; a follow-up ticket decides that with the
-# du numbers this run prints), or anything outside the SSH user's home (or system
-# caches under the sudo guard).
+# du numbers this run prints), or anything outside runner/cache paths.
+#
+# Runner discovery: runner dirs are looked for under the SSH user's home first; if
+# none are found there and the user is root / has passwordless sudo, the search
+# widens to the filesystem root (-xdev, maxdepth 4), and every runner home found
+# (plus its user caches) is processed with sudo (OPS-267 round 2: on ovh-devops-001
+# the runner does not live under the SSH user's home). If the host is still at or
+# over the threshold after the clean, the leg prints the top-level du of / and
+# fails, so the monitor keeps paging honestly and the log names the real consumer.
 #
 # Runs on a GitHub-hosted runner and SSHes in with the same per-host secrets and
 # pinned host keys as runner-health.yml (OPS-33): <PREFIX>_VPS_HOST/_VPS_USERNAME/
@@ -95,8 +102,8 @@ jobs:
           set -euo pipefail
           THRESHOLD="$1"; DRY="$2"
           [ -n "$THRESHOLD" ] || { echo "bad threshold arg"; exit 2; }
-          pct()    { df --output=pcent  / | awk 'NR==2 {gsub(/%/,""); print $1}'; }
-          avail()  { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
+          pct()   { df --output=pcent  / | awk 'NR==2 {gsub(/%/,""); print $1}'; }
+          avail() { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
           before_pct=$(pct); before_avail=$(avail)
           echo "before: ${before_pct}% used (threshold ${THRESHOLD}%)"
           if [ "$before_pct" -lt "$THRESHOLD" ]; then
@@ -104,63 +111,89 @@ jobs:
             exit 0
           fi
 
+          # Privilege prefix for paths outside the SSH user's own home.
+          S=""
+          if [ "$(id -u)" != "0" ]; then
+            if sudo -n true 2>/dev/null; then S="sudo -n"; else S=""; fi
+          fi
+          priv() { if [ -z "$S" ]; then "$@"; else $S "$@"; fi; }
+
+          # ── Discover runner dirs: the SSH user's home first, then the fs root ──
+          RUNNER_DIRS=$(find "$HOME" -maxdepth 4 \( -type d -name _work -o -type d -name _diag -o -type d -name _tool \) -print 2>/dev/null || true)
+          if [ -z "$RUNNER_DIRS" ] && [ -n "$S" ]; then
+            RUNNER_DIRS=$(priv find / -xdev -maxdepth 4 \( -type d -name _work -o -type d -name _diag -o -type d -name _tool \) -print 2>/dev/null || true)
+          fi
+
+          # Homes to treat as runner homes: the SSH user's, plus the parent homes of
+          # any runner dirs found elsewhere (e.g. /root/actions-runner/_work -> /root).
+          HOMES="$HOME"
+          for d in $RUNNER_DIRS; do
+            h=$(dirname "$(dirname "$d")")
+            case " $HOMES " in *" $h "*) ;; *) HOMES="$HOMES $h" ;; esac
+          done
+          HOME_S=""
+          for h in $HOMES; do
+            case "$h" in "$HOME") HOME_S="$HOME_S 0" ;; *) HOME_S="$HOME_S 1" ;; esac
+          done
+
           echo "--- breakdown (what is using the disk) ---"
-          find "$HOME" -maxdepth 3 \( -type d -name _work -o -type d -name _diag -o -type d -name _tool \) -print 2>/dev/null \
-            | while IFS= read -r d; do du -sh "$d" 2>/dev/null || true; done
-          find "$HOME" -maxdepth 4 -type d -name _work -print 2>/dev/null \
-            | while IFS= read -r w; do du -sh "$w"/*/* 2>/dev/null | sort -h | tail -8 || true; done
-          du -sh "$HOME/.npm" "$HOME/.cache/pip" "$HOME/.cache/ms-playwright" "$HOME/.cache/yarn" 2>/dev/null || true
+          echo "homes: $HOMES"
+          for d in $RUNNER_DIRS; do priv du -sh "$d" 2>/dev/null || true; done
+          for d in $RUNNER_DIRS; do
+            case "$d" in */_work) priv du -sh "$d"/*/* 2>/dev/null | sort -h | tail -8 || true ;; esac
+          done
+          for h in $HOMES; do priv du -sh "$h/.npm" "$h/.cache/pip" "$h/.cache/ms-playwright" "$h/.cache/yarn" 2>/dev/null || true; done
           df -h / | tail -1
 
           echo "--- clean (regenerable paths only) ---"
           [ "$DRY" = "1" ] && echo "[dry run: nothing is deleted]"
 
-          # Runner diagnostics logs older than 3 days.
-          find "$HOME" -maxdepth 4 -type d -name _diag -print 2>/dev/null \
-            | while IFS= read -r d; do
-                OLD=$(find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print 2>/dev/null | wc -l)
-                if [ "$OLD" -gt 0 ]; then
-                  SZ=$(find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1)
-                  echo "runner diag >3d: ${OLD} file(s), ${SZ} in $d"
-                  if [ "$DRY" != "1" ]; then
-                    find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -delete
-                  fi
-                fi
-              done
-
-          # Tool-cache and Playwright entries older than 14 days.
-          find "$HOME" -maxdepth 4 -type d \( -name _tool -o -path '*/.cache/ms-playwright' \) -print 2>/dev/null \
-            | while IFS= read -r t; do
-                for e in "$t"/*; do
-                  [ -e "$e" ] || continue
-                  if [ -n "$(find "$e" -maxdepth 0 -mtime +14 -print 2>/dev/null)" ]; then
-                    SZ=$(du -sh "$e" 2>/dev/null | cut -f1)
-                    echo "cache >14d: $e ($SZ)"
-                    if [ "$DRY" != "1" ]; then
-                      rm -rf -- "$e"
-                    fi
-                  fi
-                done
-              done
-
-          # npm and pip caches: fully regenerable.
-          for c in "$HOME/.npm/_cacache" "$HOME/.cache/pip" "$HOME/.cache/yarn"; do
-            if [ -e "$c" ]; then
-              SZ=$(du -sh "$c" 2>/dev/null | cut -f1)
-              echo "cache: $c ($SZ)"
+          # Runner diagnostics logs older than 3 days, in every runner dir.
+          for d in $RUNNER_DIRS; do
+            case "$d" in */_diag) ;; *) continue ;; esac
+            OLD=$(priv find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print 2>/dev/null | wc -l)
+            if [ "$OLD" -gt 0 ]; then
+              SZ=$(priv find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1)
+              echo "runner diag >3d: ${OLD} file(s), ${SZ} in $d"
               if [ "$DRY" != "1" ]; then
-                rm -rf -- "$c"
+                priv find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -delete
               fi
             fi
           done
 
+          # Tool-cache and Playwright entries older than 14 days, in every runner home.
+          for h in $HOMES; do
+            for t in $(priv find "$h" -maxdepth 4 -type d \( -name _tool -o -path '*/.cache/ms-playwright' \) -print 2>/dev/null || true); do
+              for e in "$t"/*; do
+                [ -e "$e" ] || continue
+                if [ -n "$(priv find "$e" -maxdepth 0 -mtime +14 -print 2>/dev/null)" ]; then
+                  SZ=$(priv du -sh "$e" 2>/dev/null | cut -f1)
+                  echo "cache >14d: $e ($SZ)"
+                  if [ "$DRY" != "1" ]; then
+                    priv rm -rf -- "$e"
+                  fi
+                fi
+              done
+            done
+
+            # npm and pip caches: fully regenerable.
+            for c in "$h/.npm/_cacache" "$h/.cache/pip" "$h/.cache/yarn"; do
+              if [ -e "$c" ]; then
+                SZ=$(priv du -sh "$c" 2>/dev/null | cut -f1)
+                echo "cache: $c ($SZ)"
+                if [ "$DRY" != "1" ]; then
+                  priv rm -rf -- "$c"
+                fi
+              fi
+            done
+          done
+
           # System caches only as root or with passwordless sudo.
-          if [ "$(id -u)" = "0" ] || sudo -n true 2>/dev/null; then
-            S=""; [ "$(id -u)" != "0" ] && S="sudo -n"
+          if [ -n "$S" ] || [ "$(id -u)" = "0" ]; then
             echo "system caches: journald vacuum to 200M, apt clean"
             if [ "$DRY" != "1" ]; then
-              $S journalctl --vacuum-size=200M >/dev/null 2>&1 || true
-              $S apt-get clean >/dev/null 2>&1 || true
+              priv journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+              priv apt-get clean >/dev/null 2>&1 || true
             fi
           else
             echo "no root/passwordless sudo: system caches skipped"
@@ -170,7 +203,9 @@ jobs:
           freed=$(( after_avail - before_avail ))
           echo "after: ${after_pct}% used, $(( freed / 1024 / 1024 )) MB freed"
           if [ "$after_pct" -ge "$THRESHOLD" ]; then
-            echo "still at or over threshold -- see the breakdown above for the next move"
+            echo "still at or over threshold -- top-level consumers:"
+            priv du -x -d1 / 2>/dev/null | sort -rn | head -10
+            echo "runner dirs found: ${RUNNER_DIRS:-none}"
             exit 1
           fi
           exit 0
