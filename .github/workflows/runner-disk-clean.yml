@@ -144,6 +144,7 @@ jobs:
           echo "--- breakdown (what is using the disk) ---"
           echo "homes: $HOMES"
           for d in $RUNNER_DIRS; do priv du -sh "$d" 2>/dev/null || true; done
+          for h in $HOMES; do priv du -sh "$h"/* 2>/dev/null | sort -h | tail -10 || true; done
           for d in $RUNNER_DIRS; do
             case "$d" in */_work) priv du -sh "$d"/*/* 2>/dev/null | sort -h | tail -8 || true ;; esac
           done
@@ -204,9 +205,9 @@ jobs:
             # /tmp entries untouched for 3+ days: regenerable scratch. Age-gated so a
             # live job's recent files are never touched; systemd-private-* (live
             # user sessions) excluded by name.
-            CNT=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -print 2>/dev/null | wc -l)
+            CNT=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -print 2>/dev/null | wc -l || true)
             if [ "$CNT" -gt 0 ]; then
-              SZ=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1)
+              SZ=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1 || true)
               echo "tmp >3d: ${CNT} entry(ies), ${SZ}"
               if [ "$DRY" != "1" ]; then
                 priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -exec rm -rf -- {} + 2>/dev/null || true
