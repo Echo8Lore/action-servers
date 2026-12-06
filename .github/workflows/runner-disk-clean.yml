@@ -213,6 +213,19 @@ jobs:
                 priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' -atime +3 -exec rm -rf -- {} + 2>/dev/null || true
               fi
             fi
+
+            # CI-job scratch leaks fast (ovh-staging measured ~300M tmpXXXXXX dirs
+            # accumulating to 30G in 9 days): a CI job's tmp lives minutes, so the
+            # 3-day tier never reaches it in time. Anything unmodified for 6 HOURS
+            # is dead scratch; dot-entries (session sockets etc.) are never touched.
+            CNT2=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' ! -name '.*' -mmin +360 -print 2>/dev/null | wc -l || true)
+            if [ "$CNT2" -gt 0 ]; then
+              SZ2=$(priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' ! -name '.*' -mmin +360 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1 || true)
+              echo "tmp >6h (CI scratch): ${CNT2} entry(ies), ${SZ2}"
+              if [ "$DRY" != "1" ]; then
+                priv find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' ! -name '.*' -mmin +360 -exec rm -rf -- {} + 2>/dev/null || true
+              fi
+            fi
           else
             echo "no root/passwordless sudo: system caches skipped"
           fi
