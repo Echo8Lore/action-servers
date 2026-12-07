@@ -1,8 +1,15 @@
 name: Runner Disk Clean
 
 # OPS-267: clears regenerable runner cruft on fleet hosts whose disk is at/over the
-# inventory threshold. Dispatched on demand (operator or EDI via gh); the Runner
-# Health Monitor's disk alert clears on its next run once usage drops below threshold.
+# inventory threshold. Runs daily on a schedule (OPS-300, operator ruling 2026-12-07)
+# and on demand (operator or EDI via gh); the Runner Health Monitor's disk alert clears
+# on its next run once usage drops below threshold.
+#
+# The daily schedule (OPS-300) is the safety net that keeps a box from drifting to the
+# threshold between human attention. A scheduled run has no inputs, so it cleans every
+# host (legs under the threshold no-op), never dry-runs, and NEVER prunes docker:
+# prune_docker stays manual-only (operator-gated, OPS-267). The leaks themselves are
+# fixed at the source in the CI workflows (WEAP-650).
 #
 # What it removes (regenerable only, nothing the runner cannot rebuild):
 #   - runner diagnostics logs (_diag/*.log) older than 3 days
@@ -32,6 +39,8 @@ name: Runner Disk Clean
 #   dry_run - print what would be freed without deleting
 
 on:
+  schedule:
+    - cron: '41 4 * * *'   # daily, 04:41 UTC (OPS-300); no inputs: all hosts, no dry run, no docker prune
   workflow_dispatch:
     inputs:
       only:
