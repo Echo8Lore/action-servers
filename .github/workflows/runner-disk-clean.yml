@@ -5,11 +5,15 @@ name: Runner Disk Clean
 # and on demand (operator or EDI via gh); the Runner Health Monitor's disk alert clears
 # on its next run once usage drops below threshold.
 #
-# The daily schedule (OPS-300) is the safety net that keeps a box from drifting to the
-# threshold between human attention. A scheduled run has no inputs, so it cleans every
-# host (legs under the threshold no-op), never dry-runs, and NEVER prunes docker:
-# prune_docker stays manual-only (operator-gated, OPS-267). The leaks themselves are
-# fixed at the source in the CI workflows (WEAP-650).
+# The daily schedule (OPS-300) is a safety net: it bounds how long an over-threshold host
+# stays over (about a day at most) without a human dispatch. It does NOT act below the
+# threshold, so runner-health still pages first. A scheduled run has no inputs, so it
+# cleans every host (legs under the threshold no-op), never dry-runs, and NEVER prunes
+# docker: prune_docker stays manual-only (operator-gated, OPS-267). This workflow sends
+# no page of its own; a failed leg shows only as a failed run, and runner-health's disk
+# alert is the pager. GitHub schedules run in UTC, may start late, and are disabled
+# after 60 days with no repo activity (public repo). The leaks themselves are fixed at
+# the source in the CI workflows (WEAP-650).
 #
 # What it removes (regenerable only, nothing the runner cannot rebuild):
 #   - runner diagnostics logs (_diag/*.log) older than 3 days

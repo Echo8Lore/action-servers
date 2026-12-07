@@ -132,6 +132,13 @@ sudo docker image prune -a --filter 'until=168h' -f   # remove images >7 days ol
 The monitor warns at 85%. If a host fills repeatedly, tighten the prune schedule or
 add a second host (see Scaling).
 
+**Runner Disk Clean** (`runner-disk-clean.yml`, OPS-267/OPS-300) clears regenerable
+runner cruft (old runner logs and tool cache, npm/pip caches, CI /tmp scratch older than
+6 h) on any host at or over its threshold. It runs daily at 04:41 UTC (all hosts, no dry
+run, no docker prune) and on demand: `gh workflow run runner-disk-clean.yml` with
+optional `-f only=<host> -f dry_run=true`. Docker prune is manual only:
+`-f prune_docker=true`. GitHub disables the schedule after 60 days with no repo activity.
+
 ## Stale jobs
 
 The monitor flags in-progress runs older than 60 min. To clear one:
