@@ -88,7 +88,7 @@ jobs:
           cd "$OLD" && sudo -n ./svc.sh uninstall
           echo "old service uninstalled"
           # ── register fresh as the runner account (same unit name, same labels) ──
-          sudo -n mv "/tmp/register-runner.sh.$$" /tmp/register-runner.sh.move && sudo -n bash /tmp/register-runner.sh.move \
+          sudo -n mv "$SCRIPT" /tmp/register-runner.sh.move && sudo -n bash /tmp/register-runner.sh.move \
             --scope repo --target ResearchMonkey/warhammer-40k-database \
             --name wh40k-runner-01 \
             --labels self-hosted,Linux,X64,vps,ci-runner,warhammer \
