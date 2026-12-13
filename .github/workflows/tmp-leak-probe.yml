@@ -136,5 +136,6 @@ jobs:
           done
           REMOTE
           rm -f "$RUNNER_TEMP/key"
-          pinned_ssh_check "$HOST_ID" "$rc"
-          exit "$rc"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"
