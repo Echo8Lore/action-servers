@@ -1,0 +1,140 @@
+name: Tmp Leak Probe
+
+# OPS-312 + OPS-109: one-off READ-ONLY probe of the two CI boxes, dispatched by EDI.
+# Nothing is installed, written, or deleted on any host; the workflow only lists.
+#
+# Section A (OPS-312, requested as a 5-minute read-only /tmp check): census every
+#   top-level /tmp entry with mtime and size, then list the contents of the newest and
+#   largest scratch dirs so the CI step that leaks tmpXXXXXX dirs can be named from
+#   evidence (dir mtimes + file paths), which unblocks OPS-300.
+# Section B (OPS-109, operator-approved 2026-11-07 "EDI runs the probe"): the wh40k
+#   runner parity probe verbatim from the ticket -- every runner unit with its service
+#   user and directory, then the per-unit checklist as the runner's user (whoami/id,
+#   os, sudo, git sparse-checkout, python, node/npm + apt policy, runner agent,
+#   browsers, Playwright cache, chromium libs, tool cache, disk, _work* sizes).
+# The gh api labels line runs separately from GaragePC (needs repo admin on the
+# wh40k repo; the workflow's GITHUB_TOKEN is scoped to this repo).
+#
+# Wiring is identical to runner-disk-clean.yml (OPS-33): hosted runner, per-host
+# <PREFIX>_VPS_HOST/_VPS_USERNAME/_VPS_SSH_KEY secrets from fleet/inventory.yml,
+# keys pinned against fleet/known_hosts. No agent ever holds an SSH key (OPS-28/33).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tmp-leak-probe
+  cancel-in-progress: false
+
+jobs:
+  load-inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      hosts: ${{ steps.hosts.outputs.hosts }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read hosts
+        id: hosts
+        run: echo "hosts=$(yq -o=json -I=0 '.hosts' fleet/inventory.yml)" >> "$GITHUB_OUTPUT"
+
+  probe:
+    needs: load-inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJson(needs.load-inventory.outputs.hosts) }}
+    name: probe (${{ matrix.host.id }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet
+      - name: Read-only probes on ${{ matrix.host.id }}
+        env:
+          HOST_ID: ${{ matrix.host.id }}
+          SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', matrix.host.ssh_secret_prefix)] }}
+          SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', matrix.host.ssh_secret_prefix)] }}
+          SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', matrix.host.ssh_secret_prefix)] }}
+        run: |
+          set -euo pipefail
+          case "$HOST_ID" in
+            ovh-staging|ovh-devops-001) ;;   # the two CI boxes only (OPS-312/OPS-109)
+            *) echo "skipped: $HOST_ID is not a CI box"; exit 0 ;;
+          esac
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
+            echo "::error::${HOST_ID}: SSH secrets not configured"; exit 1
+          fi
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -u
+          echo "################ OPS-312: /tmp census on $(hostname)"
+          if command -v sudo >/dev/null && sudo -n true 2>/dev/null; then SUDO="sudo -n"; else SUDO=""; echo "NOTE: no passwordless sudo; /tmp listing may be partial"; fi
+          echo "--- every top-level /tmp entry: mtime | du | name"
+          $SUDO find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' 2>/dev/null |
+            while read -r p; do
+              printf '%s\t%s\t%s\n' "$($SUDO stat -c '%y' "$p" 2>/dev/null | cut -d. -f1)" "$($SUDO du -sh "$p" 2>/dev/null | cut -f1)" "$p"
+            done | sort | head -100
+          echo "--- totals"
+          CNT=$($SUDO find /tmp -maxdepth 1 -mindepth 1 ! -name 'systemd-private-*' 2>/dev/null | wc -l)
+          echo "entries: $CNT"
+          echo "--- contents of the 8 newest tmp* scratch dirs (paths hint at the owning step)"
+          for d in $($SUDO find /tmp -maxdepth 1 -mindepth 1 -name 'tmp*' ! -name 'systemd-private-*' -printf '%T@\t%p\n' 2>/dev/null | sort -rn | head -8 | cut -f2); do
+            echo "=== $d"
+            $SUDO find "$d" -maxdepth 2 -printf '%y %TY-%Tm-%Td %TH:%TM %s %p\n' 2>/dev/null | head -25
+          done
+          echo "--- contents of the 4 largest tmp* scratch dirs"
+          for d in $($SUDO du -s /tmp/tmp* 2>/dev/null | sort -rn | head -4 | cut -f2); do
+            echo "=== $d"
+            $SUDO find "$d" -maxdepth 2 -printf '%y %s %p\n' 2>/dev/null | head -25
+          done
+          echo "################ OPS-109: wh40k runner parity probe on $(hostname)"
+          systemctl list-units --all --no-legend --plain 'actions.runner.*' 2>/dev/null | awk '{print $1}' |
+            while read -r u; do
+              printf '%s | User=%s | %s\n' "$u" "$(systemctl show -p User --value "$u" | sed 's/^$/root/')" \
+                "$(systemctl show -p WorkingDirectory --value "$u")"
+            done
+          units=$(systemctl list-units --all --no-legend --plain \
+            'actions.runner.ResearchMonkey-warhammer-40k-database.*' 2>/dev/null | awk '{print $1}')
+          [ -n "$units" ] || { echo "no wh40k runner unit on $(hostname)"; exit 0; }
+          inner='
+          echo "--- whoami / id";        whoami; id
+          echo "--- os / kernel";        lsb_release -ds; uname -r
+          echo "--- sudo";               sudo -n true 2>/dev/null && echo "sudo: YES" || echo "sudo: NO"
+          echo "--- git";                git --version
+                                   git --list-cmds=builtins | grep -qx sparse-checkout && echo "sparse-checkout: present" || echo "sparse-checkout: MISSING"
+          echo "--- python";             python3 --version; python3 -m pytest --version 2>&1 | head -1
+          echo "--- node / npm";         command -v node; node --version 2>&1; npm --version 2>&1
+                                   apt-cache policy nodejs 2>/dev/null | sed -n 1,3p
+          echo "--- runner agent";       "$1/bin/Runner.Listener" --version 2>&1 | head -1
+          echo "--- browsers on PATH";   b=$(which chromium chromium-browser google-chrome 2>/dev/null); echo "${b:-(none on PATH - expected; Playwright bundles its own)}"
+          echo "--- Playwright cache";   ls -d "$HOME"/.cache/ms-playwright/chromium* 2>/dev/null || echo "(no Playwright Chromium under $HOME/.cache/ms-playwright)"
+          echo "--- chromium libs";      dpkg -l | grep -E "libnss3|libatk1|libgbm1|libasound2|libxkbcommon0" | awk "{print \$2, \$3}"
+          echo "--- tool cache";         echo "AGENT_TOOLSDIRECTORY=${AGENT_TOOLSDIRECTORY:-unset}"
+                                   d=${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}; ls -ld "$d" 2>&1
+                                   [ -w "$d" ] && echo "tool cache writable: YES" || echo "tool cache writable: NO"
+          echo "--- disk";               df -h / | tail -1
+          '
+          for unit in $units; do
+            user=$(systemctl show -p User --value "$unit"); user=${user:-root}
+            wd=$(systemctl show -p WorkingDirectory --value "$unit")
+            home=$(getent passwd "$user" | cut -d: -f6)
+            path=$(sudo -n cat "$wd/.path" 2>/dev/null || echo /usr/local/bin:/usr/bin:/bin)
+            mapfile -t runner_env < <(sudo -n grep -vE '^[[:space:]]*(#|$)' "$wd/.env" 2>/dev/null)
+            echo "=================== $(hostname)  $unit"
+            echo "service user: $user    runner dir: $wd"
+            sudo -n sh -c 'du -sh "$0"/_work* 2>/dev/null' "$wd" || true
+            sudo -n -u "$user" -H env -i HOME="$home" PATH="$path" "${runner_env[@]}" bash -c "$inner" _ "$wd"
+          done
+          REMOTE
+          rm -f "$RUNNER_TEMP/key"
+          pinned_ssh_check "$HOST_ID" "$rc"
+          exit "$rc"
