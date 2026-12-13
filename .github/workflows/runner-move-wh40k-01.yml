@@ -52,9 +52,9 @@ jobs:
           CONFIRM: ${{ inputs.confirm }}
           TOKEN: ${{ secrets.WH40K_RUNNER_REG_TOKEN }}
           HOST_ID: ovh-staging
-          SSH_HOST: ${{ secrets.STAGING_VPS_HOST }}
-          SSH_USER: ${{ secrets.STAGING_VPS_USERNAME }}
-          SSH_KEY: ${{ secrets.STAGING_VPS_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DEVOPS_VPS_HOST }}
+          SSH_USER: ${{ secrets.DEVOPS_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.DEVOPS_VPS_SSH_KEY }}
         run: |
           set -euo pipefail
           [ "$CONFIRM" = "wh40k-runner-01" ] || { echo "::error::confirm input must be exactly wh40k-runner-01"; exit 1; }
