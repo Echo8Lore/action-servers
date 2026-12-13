@@ -185,18 +185,20 @@ jobs:
           chmod 600 "$RUNNER_TEMP/key"
           pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key" || verdict hostkey
           rc=0
-          USAGE=$(ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-                    "df / | awk 'NR==2 {print \$5}' | tr -d '%'" 2> "$RUNNER_TEMP/ssh.err") || rc=$?
+          READ=$(ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+                  "v=\$(df / | awk 'NR==2 {print \$5}' | tr -d '%'); r=no; [ -f /var/run/reboot-required ] && r=yes; echo \"\$v \$r\"" 2> "$RUNNER_TEMP/ssh.err") || rc=$?
           krc=0
           pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
           [ "$krc" -eq 2 ] && verdict hostkey
           if [ "$rc" -ne 0 ]; then
             echo "::error::${HOST_ID}: SSH failed (exit ${rc})"; verdict ssh
           fi
+          USAGE=${READ% *}
+          REBOOT=${READ##* }
           case "$USAGE" in
             ''|*[!0-9]*) echo "::error::${HOST_ID}: could not read disk usage"; verdict ssh ;;
           esac
-          { echo "usage=${USAGE}"; echo "status=ok"; } >> "$GITHUB_OUTPUT"
+          { echo "usage=${USAGE}"; echo "reboot=${REBOOT:-no}"; echo "status=ok"; } >> "$GITHUB_OUTPUT"
 
       # The Probe step printed the ::error:: for each of these two.
       - name: Host key matches fleet/known_hosts
@@ -217,6 +219,22 @@ jobs:
           echo "Host disk: ${USAGE}% (threshold ${THRESHOLD}%)"
           if [ "$USAGE" -ge "$THRESHOLD" ]; then
             echo "::error::${HOST_ID}: disk ${USAGE}% is at or over the ${THRESHOLD}% threshold"; exit 1
+          fi
+
+      # OPS-52 (operator ruling 2026-12-13): detect and page, never auto-reboot —
+      # host reboots are operator-manual by design. Debian/Ubuntu creates
+      # /var/run/reboot-required when a pending kernel/library update needs one;
+      # the probe read it in the same SSH pass as the disk usage.
+      - name: No reboot pending
+        env:
+          HOST_ID: ${{ matrix.host.id }}
+          REBOOT: ${{ steps.probe.outputs.reboot }}
+        run: |
+          set -euo pipefail
+          echo "Reboot required: ${REBOOT:-unknown}"
+          if [ "${REBOOT:-}" = "yes" ]; then
+            echo "::error::${HOST_ID}: reboot required (a pending update needs one). Reboots are operator-manual (OPS-52): reboot this host by hand."
+            exit 1
           fi
 
   # ── Stale in-progress jobs (>60 min) across known repos ──────────────────

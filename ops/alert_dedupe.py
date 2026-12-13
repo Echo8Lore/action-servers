@@ -97,14 +97,16 @@ REPEAT_MIN = 360
 # check-disk step name -> cause. Keep in sync with runner-health.yml's check-disk job.
 DISK_STEPS = {
     "Disk under threshold": "disk",
+    "No reboot pending": "reboot",
     "SSH reachable": "ssh",
     "Host key matches fleet/known_hosts": "hostkey",
 }
-DISK_KEY_PREFIX = {"disk": "disk", "unknown": "disk", "ssh": "disk-ssh", "hostkey": "disk-hostkey"}
+DISK_KEY_PREFIX = {"disk": "disk", "unknown": "disk", "reboot": "reboot", "ssh": "disk-ssh", "hostkey": "disk-hostkey"}
 DISK_LINES = [   # (cause, message prefix); one line per cause, hosts listed
     ("disk", "HIGH - Disk over threshold on: "),
     ("hostkey", "HIGH - HOST KEY MISMATCH (or no pinned key), disk not checked, on: "),
     ("ssh", "HIGH - SSH unreachable (or secrets missing), disk not checked, on: "),
+    ("reboot", "MEDIUM - Reboot required (pending update; reboots are operator-manual, OPS-52) on: "),
     ("unknown", "HIGH - check-disk failed (cause not reported) on: "),
 ]
 DISK_FALLBACK = ("HIGH - Disk over threshold (or SSH unreachable, or host key mismatch) "
