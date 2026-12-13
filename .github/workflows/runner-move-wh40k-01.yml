@@ -1,0 +1,116 @@
+name: Runner Move wh40k-runner-01
+
+# OPS-109 step 2 (operator pre-approval 2026-11-07, condition confirmed by the
+# OPS-109 probe 2026-12-13: wh40k-runner-01 runs as wl_admin, not runner; operator
+# GO 2026-12-13 "move wh40k-runner-01 to the runner account via the workflow path"):
+# moves wh40k-runner-01 from wl_admin's home (/home/wl_admin/actions-runner) to the
+# runner account under /opt/runners/, re-registered fresh (register-runner.sh --replace
+# semantics; same unit name, so fleet/inventory.yml is unchanged) with the same labels.
+#
+# Safety rails, all abort before any change:
+#   - the typed confirm input must be exactly 'wh40k-runner-01'
+#   - /home/wl_admin/actions-runner/.runner must name wh40k-runner-01 (vps-ci-runner-01
+#     lives in a subdirectory of that tree and must never be touched)
+#   - no Runner.Worker process anywhere on the box (the ticket's idle criterion, OPS-74)
+#   - no queued/running wh40k jobs (checked from GaragePC before dispatch: busy=false)
+#
+# After the re-registration the workflow verifies on the box (unit User=runner,
+# sudo unavailable as the job user) and deletes ONLY the old wh40k work dir.
+# The old install tree stays (a later ticket decides; wl-runner shares it).
+#
+# The registration token arrives via the WH40K_RUNNER_REG_TOKEN repo secret, minted
+# fresh by EDI right before dispatch (~1h life) and deleted right after; GitHub masks
+# secret values in logs, and the token never appears in any input, file, or env dump.
+#
+# Wiring as the other fleet workflows (OPS-33): hosted runner, per-host secrets,
+# pinned keys via fleet/pinned-ssh.sh. No agent ever holds an SSH key (OPS-28/33).
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type wh40k-runner-01 to confirm the move'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-move-wh40k-01
+  cancel-in-progress: false
+
+jobs:
+  move:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet,runners
+      - name: Move wh40k-runner-01 to the runner account on ovh-staging
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          TOKEN: ${{ secrets.WH40K_RUNNER_REG_TOKEN }}
+          HOST_ID: ovh-staging
+          SSH_HOST: ${{ secrets.STAGING_VPS_HOST }}
+          SSH_USER: ${{ secrets.STAGING_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.STAGING_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "wh40k-runner-01" ] || { echo "::error::confirm input must be exactly wh40k-runner-01"; exit 1; }
+          [ -n "$TOKEN" ]  || { echo "::error::WH40K_RUNNER_REG_TOKEN secret is not set (mint one: gh api -X POST repos/ResearchMonkey/warhammer-40k-database/actions/runners/registration-token)"; exit 1; }
+          [ -n "$SSH_HOST" ] || { echo "::error::STAGING SSH secrets not configured"; exit 1; }
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          scp -O "${PINNED_SSH_OPTS[@]}" runners/register-runner.sh "$SSH_USER@$SSH_HOST:/tmp/register-runner.sh.$$" || { echo "::error::scp of register-runner.sh failed"; exit 1; }
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" bash -s -- /tmp/register-runner.sh.$$ "$TOKEN" <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -euo pipefail
+          SCRIPT="$1"; TOKEN="$2"
+          OLD=/home/wl_admin/actions-runner
+          UNIT=actions.runner.ResearchMonkey-warhammer-40k-database.wh40k-runner-01.service
+          # ── safety rail 1: the old install really is wh40k-runner-01's ──────────
+          sudo -n test -f "$OLD/.runner" || { echo "MOVE-ABORT: $OLD/.runner not found"; exit 1; }
+          sudo -n grep -q '"agentName":"wh40k-runner-01"' "$OLD/.runner" 2>/dev/null \
+            || sudo -n grep -q 'wh40k-runner-01' "$OLD/.runner" \
+            || { echo "MOVE-ABORT: $OLD/.runner does not name wh40k-runner-01"; exit 1; }
+          echo "rail1 ok: $OLD is wh40k-runner-01's install"
+          # ── safety rail 2: no live job anywhere on the box ──────────────────────
+          n=$(pgrep -c -x Runner.Worker 2>/dev/null || true); n=${n:-0}
+          [ "$n" = "0" ] || { echo "MOVE-ABORT: $n Runner.Worker process(es) running (a job is live)"; exit 1; }
+          echo "rail2 ok: box idle"
+          # ── stop + uninstall the old service ───────────────────────────────────
+          sudo -n systemctl stop "$UNIT" 2>/dev/null || true
+          cd "$OLD" && sudo -n ./svc.sh uninstall
+          echo "old service uninstalled"
+          # ── register fresh as the runner account (same unit name, same labels) ──
+          sudo -n mv "/tmp/register-runner.sh.$$" /tmp/register-runner.sh.move && sudo -n bash /tmp/register-runner.sh.move \
+            --scope repo --target ResearchMonkey/warhammer-40k-database \
+            --name wh40k-runner-01 \
+            --labels self-hosted,Linux,X64,vps,ci-runner,warhammer \
+            --token "$TOKEN"
+          sudo -n rm -f /tmp/register-runner.sh.move
+          # ── verify on the box ───────────────────────────────────────────────────
+          u=$(sudo -n systemctl show -p User --value "$UNIT"); u=${u:-root}
+          [ "$u" = "runner" ] || { echo "MOVE-ABORT: unit User=$u, expected runner"; exit 1; }
+          if sudo -n -u runner sudo -n true 2>/dev/null; then
+            echo "MOVE-ABORT: the job user can still sudo"; exit 1
+          fi
+          echo "verified: unit User=runner; runner has no sudo"
+          # ── reclaim disk: delete ONLY the old wh40k work dir ────────────────────
+          echo "old _work* under $OLD:"
+          sudo -n du -sh "$OLD"/_work* 2>/dev/null || true
+          if sudo -n test -d "$OLD/_work_wh40k"; then
+            sudo -n rm -rf -- "$OLD/_work_wh40k"
+            echo "deleted $OLD/_work_wh40k"
+          else
+            echo "NOTE: $OLD/_work_wh40k not present; nothing extra deleted (conservative)"
+          fi
+          echo "MOVE-OK: wh40k-runner-01 now runs as runner under /opt/runners/"
+          REMOTE
+          rm -f "$RUNNER_TEMP/key"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"

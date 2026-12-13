@@ -103,6 +103,7 @@ class FleetSshWiring(unittest.TestCase):
         "runner-restart.yml": WORKFLOWS / "runner-restart.yml",
         "runner-disk-clean.yml": WORKFLOWS / "runner-disk-clean.yml",
         "tmp-leak-probe.yml": WORKFLOWS / "tmp-leak-probe.yml",
+        "runner-move-wh40k-01.yml": WORKFLOWS / "runner-move-wh40k-01.yml",
         "collect-host.sh": HERE / "collect-host.sh",
     }
     FLEET_INVENTORY = WORKFLOWS / "fleet-inventory.yml"
