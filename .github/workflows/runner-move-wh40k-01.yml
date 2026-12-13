@@ -46,7 +46,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          sparse-checkout: fleet,runners
+          sparse-checkout: |
+            fleet
+            runners
       - name: Move wh40k-runner-01 to the runner account on ovh-staging
         env:
           CONFIRM: ${{ inputs.confirm }}
