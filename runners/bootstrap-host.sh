@@ -16,7 +16,9 @@
 #     python3-venv build-essential, etc.)
 #   - GitHub CLI (gh, from GitHub's apt repo)
 #   - Per-project packages from runners/packages.d/*.txt (all of them, see below)
-#   - Node.js 20 (via NodeSource)
+#   - Node.js 24 (via NodeSource; OPS-109 ruling 2026-12-13: 24 is the fleet line —
+#     longest LTS window; CI jobs pin their own line via actions/setup-node, so the
+#     host Node is only the fallback/parity baseline)
 #   - Docker CE + Buildx + Compose plugins
 #   - Playwright system deps + Chromium (for the 'runner' user)
 #   - A dedicated 'runner' service user in the docker group
@@ -256,10 +258,10 @@ else
   echo "    (none)"
 fi
 
-# ── Node.js 20 (NodeSource) ──────────────────────────────────────────────
-echo ">>> Installing Node.js 20..."
-if ! command -v node &>/dev/null || [[ "$(node -v)" != v20* ]]; then
-  curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+# ── Node.js 24 (NodeSource) ──────────────────────────────────────────────
+echo ">>> Installing Node.js 24..."
+if ! command -v node &>/dev/null || [[ "$(node -v)" != v24* ]]; then
+  curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
   apt-get install -y -qq nodejs
 fi
 echo "Node: $(node -v), npm: $(npm -v)"
