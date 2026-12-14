@@ -143,8 +143,10 @@ jobs:
           grep -qi '^kbdinteractiveauthentication no$' <<<"$POST" || { echo "::error::${HOST_ID}: kbdinteractiveauthentication is not 'no' after reload"; exit 1; }
 
           # Gate 6: a FRESH key login (new connection, post-reload) still works.
+          # Prints hostname only: this repo is public and its run logs are
+          # world-readable, so the SSH username must not land in them.
           rssh "FRESH KEY LOGIN FAILED after reload. The drop-in only disables password auth (key auth is untouched) -- investigate this host before dispatching any other host" \
-            'echo "fresh key login ok: $(whoami)@$(hostname)"'
+            'echo "fresh key login ok: $(hostname)"'
 
           # Gate 7: the ticket's close-probe: no-auth must report publickey only.
           PROBE=$(ssh "${PINNED_SSH_OPTS[@]}" -o PreferredAuthentications=none "${SSH_USER}@${SSH_HOST}" true 2>&1) || true
