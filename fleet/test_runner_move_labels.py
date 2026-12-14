@@ -133,6 +133,25 @@ class LabelReadTest(unittest.TestCase):
         self.assertNotRegex(t, r"LABELS=['\"]?[A-Za-z]", "LABELS assigned a literal")
 
 
+    def test_the_remote_script_gets_the_inventory_labels(self):
+        # the ssh call passes "$TOKEN" "$LABELS" in the order the remote reads them,
+        # so --labels never receives the token (review L1)
+        t = workflow_text()
+        self.assertEqual(len(re.findall(r'bash -s -- /tmp/register-runner\.sh\.\$\$ "\$TOKEN" "\$LABELS" <<', t)), 1)
+        self.assertEqual(len(re.findall(r'SCRIPT="\$1"; TOKEN="\$2"; LABELS="\$3"', t)), 1)
+
+    def test_the_pin_check_runs_before_any_cleanup(self):
+        # the _diag pin check must come after the registration and before the old
+        # work dir is deleted, MOVE-OK and the end of the remote script (review L4)
+        t = workflow_text()
+        order = [t.index('--labels "$LABELS"'),
+                 t.index("MOVE-ABORT: pin label wh40k-runner-01 missing"),
+                 t.index('rm -rf -- "$OLD/_work_wh40k"'),
+                 t.index("MOVE-OK:"),
+                 t.index("\n          REMOTE\n")]
+        self.assertEqual(order, sorted(order))
+
+
 class DiagPinCheckTest(unittest.TestCase):
     def run_check(self, logs):
         """logs: list of (file name, text). Returns (rc, stdout)."""
