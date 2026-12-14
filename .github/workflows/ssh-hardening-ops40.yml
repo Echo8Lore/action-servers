@@ -1,0 +1,166 @@
+name: SSH Hardening (OPS-40)
+
+# OPS-40: disable password + keyboard-interactive SSH auth on a fleet CI box by
+# writing /etc/ssh/sshd_config.d/10-no-passwords.conf (PasswordAuthentication no,
+# KbdInteractiveAuthentication no) and reloading ssh. Dispatch once per host, one
+# host at a time (the concurrency group serializes even simultaneous dispatches);
+# the operator applies hosting-vps by hand (web host, OPS-17/OPS-28 -- that host is
+# deliberately not selectable below).
+#
+# The file name matters (operator note 2026-09-27 on OPS-40): cloud-init's
+# /etc/ssh/sshd_config.d/50-cloud-init.conf sets PasswordAuthentication yes and
+# sshd takes the FIRST value it finds, so the override must sort before it (10-*).
+#
+# Gates, in order -- a failure at any gate aborts with the host left in the state
+# the gate name says, and nothing else is touched:
+#   0. passwordless sudo for the SSH user (else abort before any change)
+#   1. /etc/ssh/sshd_config Includes sshd_config.d (else the drop-in would be
+#      dead text: abort before writing it)
+#   2. drop-in written + read back
+#   3. sshd -t passes (else abort: nothing reloaded, runtime unchanged)
+#   4. graceful reload (existing sessions survive)
+#   5. sshd -T shows passwordauthentication no + kbdinteractiveauthentication no
+#   6. a FRESH key login (new connection, post-reload) still works
+#   7. the ticket's own close-probe: ssh -o PreferredAuthentications=none must
+#      report publickey only (no password, no keyboard-interactive)
+#
+# Runs on a GitHub-hosted runner and SSHes in with the same per-host secrets and
+# pinned host keys as runner-health.yml (OPS-33): <PREFIX>_VPS_HOST/_VPS_USERNAME/
+# _VPS_SSH_KEY per fleet/inventory.yml ssh_secret_prefix, host key verified against
+# fleet/known_hosts; an unpinned host is never connected to. No agent ever holds an
+# SSH key (OPS-28/33 preserved). A failure pages once via ops/notify-telegram.sh
+# (OPS-47 pattern); success is silent (OPS-75: pages only needs-human).
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: 'Host id from fleet/inventory.yml (dispatch one host at a time)'
+        required: true
+        type: choice
+        options:
+          - ovh-staging
+          - ovh-devops-001
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ssh-hardening
+  cancel-in-progress: false
+
+jobs:
+  harden:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HOST_ID: ${{ inputs.host }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            fleet
+            ops
+
+      - name: Resolve host in fleet/inventory.yml
+        id: resolve
+        run: |
+          PREFIX=$(yq ".hosts[] | select(.id == \"${HOST_ID}\") | .ssh_secret_prefix" fleet/inventory.yml)
+          if [ -z "$PREFIX" ] || [ "$PREFIX" = "null" ]; then
+            echo "::error::${HOST_ID}: not found in fleet/inventory.yml, or no ssh_secret_prefix"
+            exit 1
+          fi
+          echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+          echo "${HOST_ID} -> secret prefix ${PREFIX}"
+
+      - name: Harden ${{ inputs.host }}
+        env:
+          SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', steps.resolve.outputs.prefix)] }}
+          SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', steps.resolve.outputs.prefix)] }}
+          SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', steps.resolve.outputs.prefix)] }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
+            echo "::error::${HOST_ID}: SSH secrets not configured"; exit 1
+          fi
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          ERR="$RUNNER_TEMP/ssh.err"
+
+          rssh() {  # rssh <what> <remote-command>: pinned ssh; abort (known state) on failure
+            local rc=0
+            ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" "$2" 2> "$ERR" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              pinned_ssh_check "$HOST_ID" "$rc" "$ERR" || true
+              cat "$ERR" >&2 2>/dev/null || true
+              echo "::error::${HOST_ID}: $1"
+              exit 1
+            fi
+          }
+
+          # Gate 0: everything below needs passwordless sudo -- abort before any change.
+          rssh "passwordless sudo unavailable for ${SSH_USER}; aborting before any change" \
+            'sudo -n true'
+
+          echo "--- pre-change state (sshd -T) ---"
+          rssh "pre-change sshd -T probe failed" \
+            'sudo -n /usr/sbin/sshd -T | grep -iE "^(passwordauthentication|kbdinteractiveauthentication)"'
+
+          # Gate 1: the Include line must exist, else the drop-in would be dead text.
+          rssh "/etc/ssh/sshd_config does not Include sshd_config.d; the drop-in would never load; aborting before writing" \
+            'sudo -n grep -nE "^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d" /etc/ssh/sshd_config'
+
+          # Gate 2: write the drop-in (10- sorts before cloud-init's 50-) and read it back.
+          rssh "writing the drop-in failed" \
+            "printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo -n tee /etc/ssh/sshd_config.d/10-no-passwords.conf"
+          echo "--- drop-in as written ---"
+          rssh "reading the drop-in back failed" \
+            'sudo -n cat /etc/ssh/sshd_config.d/10-no-passwords.conf'
+
+          # Gate 3: sshd -t BEFORE any reload: a bad config never goes live.
+          rssh "sshd -t failed; nothing reloaded, runtime unchanged" \
+            'sudo -n /usr/sbin/sshd -t'
+
+          # Gate 4: graceful reload (existing sessions survive; new connections re-read config).
+          rssh "ssh reload failed" \
+            'sudo -n systemctl reload ssh || sudo -n systemctl reload sshd'
+
+          # Gate 5: the effective config must show both off.
+          rc=0
+          POST=$(ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
+            'sudo -n /usr/sbin/sshd -T | grep -iE "^(passwordauthentication|kbdinteractiveauthentication)"' \
+            2> "$ERR") || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            pinned_ssh_check "$HOST_ID" "$rc" "$ERR" || true
+            cat "$ERR" >&2 2>/dev/null || true
+            echo "::error::${HOST_ID}: post-change sshd -T failed"; exit 1
+          fi
+          echo "--- post-change effective state (sshd -T) ---"
+          echo "$POST"
+          grep -qi '^passwordauthentication no$' <<<"$POST" || { echo "::error::${HOST_ID}: passwordauthentication is not 'no' after reload"; exit 1; }
+          grep -qi '^kbdinteractiveauthentication no$' <<<"$POST" || { echo "::error::${HOST_ID}: kbdinteractiveauthentication is not 'no' after reload"; exit 1; }
+
+          # Gate 6: a FRESH key login (new connection, post-reload) still works.
+          rssh "FRESH KEY LOGIN FAILED after reload. The drop-in only disables password auth (key auth is untouched) -- investigate this host before dispatching any other host" \
+            'echo "fresh key login ok: $(whoami)@$(hostname)"'
+
+          # Gate 7: the ticket's close-probe: no-auth must report publickey only.
+          PROBE=$(ssh "${PINNED_SSH_OPTS[@]}" -o PreferredAuthentications=none "${SSH_USER}@${SSH_HOST}" true 2>&1) || true
+          echo "--- no-auth probe (expect: Permission denied (publickey)) ---"
+          echo "$PROBE"
+          if echo "$PROBE" | grep -qiE 'password|kbdinteractive'; then
+            echo "::error::${HOST_ID}: no-auth probe still offers password/keyboard-interactive"
+            exit 1
+          fi
+          echo "${HOST_ID}: hardened -- drop-in active, sshd -T shows both no, fresh key login verified, publickey-only confirmed."
+
+      - name: Page on failure
+        if: failure()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          printf '%s\n' "OPS-40 SSH hardening FAILED on ${HOST_ID}. The gates leave the host in a known state (see the run log); no further boxes were touched. ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" | bash ops/notify-telegram.sh

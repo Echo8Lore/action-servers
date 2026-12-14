@@ -61,6 +61,7 @@ fleet host" (key `disk`) and a log warning: open the run's check-disk legs to se
 | Unsure which host serves a domain, or what runs where | Run **Fleet Inventory** (daily; dispatchable) and read its step summary. Poll, don't trust notes |
 | Alert: "scheduler degraded: dispatch timers not firing" | Neither CI box has dispatched that workflow for ~2.5 h: the monitors are back on the throttled cron (~6/day). Usually an expired/revoked PAT (both boxes fail at once) or both boxes down. See **Fleet dispatch timers → Troubleshooting** |
 | Alert: "NOTICE - dispatch slot a/b (<host>) not firing" | One box's timers are silent; cadence is at half rate. That box is down (the same run likely reports its runners offline / SSH failing), or its timers or `.env` are broken. See **Troubleshooting** |
+| Need to disable SSH password auth on a fleet CI box (OPS-40) | Dispatch **SSH Hardening (OPS-40)** with the host, one box at a time. It gates every step (passwordless sudo + `Include` line before writing, `sshd -t` before the reload, `sshd -T` + fresh key login + no-auth probe after), pages once on failure, and leaves the host in a known state. hosting-vps is by-hand only |
 
 ## Runners
 
@@ -359,6 +360,23 @@ gh run list -R Echo8Lore/action-servers --workflow runner-health.yml --limit 100
 Runs per day = count / span (in days) for each event. Expected with both boxes:
 runner-health ~48/day of `workflow_dispatch` plus ~6 `schedule`; queue-watchdog ~144/day
 (`--limit 100` then spans under a day, which is enough).
+
+## SSH hardening (OPS-40)
+
+**SSH Hardening (OPS-40)** (`ssh-hardening-ops40.yml`) disables password +
+keyboard-interactive SSH auth on a fleet CI box:
+`gh workflow run ssh-hardening-ops40.yml -f host=<id>`, **one box at a time**
+(the concurrency group serializes even simultaneous dispatches). It writes
+`/etc/ssh/sshd_config.d/10-no-passwords.conf` — the name must sort before
+cloud-init's `50-cloud-init.conf`, which sets `PasswordAuthentication yes` and
+loses to it (sshd takes the first value found) — then reloads ssh, gating every
+step: passwordless sudo and the `Include` line before anything is written,
+`sshd -t` before the reload, and after it `sshd -T` (both must read `no`), a
+fresh key login, and the ticket's no-auth probe (expect `Permission denied
+(publickey)` only). A failure aborts with the host in a known state and pages
+once. CI-2 (ovh-devops-001) was hardened this way 2026-09-27; hosting-vps is
+applied by the operator by hand (no agent SSH there, OPS-28) and is not
+selectable in the workflow.
 
 ## Host key changed
 
