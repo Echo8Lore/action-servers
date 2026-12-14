@@ -151,16 +151,28 @@ jobs:
             echo "MOVE-ABORT: the job user can still sudo"; exit 1
           fi
           echo "verified: unit User=runner; runner has no sudo"
-          # ── verify the SSOT labels actually registered (OPS-316 pattern) ───
+          # ── verify the SSOT labels reached config.sh (OPS-316 intent, mechanism
+          # fixed 2026-12-14: the runner writes NO .labels file — the first real
+          # move after OPS-316 (vps-ci-runner-01, this ticket) proved that and
+          # aborted after a fully successful registration. The on-box source of
+          # truth is the registration _diag log's "Adding option 'labels'" line;
+          # the dir is seconds old at this point, created by this very run, so
+          # the match can only be this registration.) ─────────────────────────
           SLUG="${TARGET//\//-}"
           RUNNER_DIR=/opt/runners/${SCOPE}-${SLUG}-${NAME}
-          sudo -n test -f "$RUNNER_DIR/.labels" || { echo "MOVE-ABORT: $RUNNER_DIR/.labels not found"; exit 1; }
+          LABELS_LINE=$(sudo -n grep -h "Adding option 'labels'" "$RUNNER_DIR"/_diag/Runner_*.log 2>/dev/null | tail -1)
+          [ -n "$LABELS_LINE" ] || { echo "MOVE-ABORT: no labels line in $RUNNER_DIR/_diag — registration did not log its labels"; exit 1; }
+          LABELS_VAL=$(printf '%s\n' "$LABELS_LINE" | sed -n "s/.*'labels': '\([^']*\)'.*/\1/p")
+          [ -n "$LABELS_VAL" ] || { echo "MOVE-ABORT: could not parse the labels value from: $LABELS_LINE"; exit 1; }
+          echo "registered labels (from _diag): $LABELS_VAL"
+          IFS=',' read -ra GOT <<< "$LABELS_VAL"
           IFS=',' read -ra WANT <<< "$LABELS"
           for lab in "${WANT[@]}"; do
-            sudo -n grep -qx "$lab" "$RUNNER_DIR/.labels" \
-              || { echo "MOVE-ABORT: label '$lab' missing from $RUNNER_DIR/.labels"; exit 1; }
+            found=0
+            for g in "${GOT[@]}"; do [ "$g" = "$lab" ] && found=1; done
+            [ "$found" = 1 ] || { echo "MOVE-ABORT: label '$lab' missing (registered: $LABELS_VAL)"; exit 1; }
           done
-          echo "verified: all SSOT labels present in $RUNNER_DIR/.labels"
+          echo "verified: all SSOT labels present in the registration _diag log"
           echo "MOVE-OK: $NAME now runs as runner under /opt/runners/"
           REMOTE
           rm -f "$RUNNER_TEMP/key"

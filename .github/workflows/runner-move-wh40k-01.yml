@@ -123,16 +123,20 @@ jobs:
             echo "MOVE-ABORT: the job user can still sudo"; exit 1
           fi
           echo "verified: unit User=runner; runner has no sudo"
-          # ── verify the pin label actually registered (OPS-316) ─────────────────
-          # .labels is what config.sh was invoked with — the earliest on-box proof
-          # that the SSOT labels survived the re-registration. A loud MOVE-ABORT
-          # beats a silently mis-registered runner: the pin is restorable via the
-          # API while this run goes red and gets seen.
+          # ── verify the pin label reached config.sh (OPS-316 intent; mechanism
+          # fixed 2026-12-14: no .labels file exists — see runner-move-ops143
+          # for the full note. Source of truth: registration _diag log.) ──────
           RUNNER_DIR=/opt/runners/repo-ResearchMonkey-warhammer-40k-database-wh40k-runner-01
-          sudo -n test -f "$RUNNER_DIR/.labels" || { echo "MOVE-ABORT: $RUNNER_DIR/.labels not found"; exit 1; }
-          sudo -n grep -q 'wh40k-runner-01' "$RUNNER_DIR/.labels" \
-            || { echo "MOVE-ABORT: pin label wh40k-runner-01 missing from $RUNNER_DIR/.labels"; exit 1; }
-          echo "verified: pin label wh40k-runner-01 present in $RUNNER_DIR/.labels"
+          LABELS_LINE=$(sudo -n grep -h "Adding option 'labels'" "$RUNNER_DIR"/_diag/Runner_*.log 2>/dev/null | tail -1)
+          [ -n "$LABELS_LINE" ] || { echo "MOVE-ABORT: no labels line in $RUNNER_DIR/_diag — registration did not log its labels"; exit 1; }
+          LABELS_VAL=$(printf '%s\n' "$LABELS_LINE" | sed -n "s/.*'labels': '\([^']*\)'.*/\1/p")
+          [ -n "$LABELS_VAL" ] || { echo "MOVE-ABORT: could not parse the labels value from: $LABELS_LINE"; exit 1; }
+          echo "registered labels (from _diag): $LABELS_VAL"
+          pin_found=0
+          IFS=',' read -ra GOT <<< "$LABELS_VAL"
+          for g in "${GOT[@]}"; do [ "$g" = "wh40k-runner-01" ] && pin_found=1; done
+          [ "$pin_found" = 1 ] && echo "verified: pin label wh40k-runner-01 present in the registration _diag log" \
+            || { echo "MOVE-ABORT: pin label wh40k-runner-01 missing (registered: $LABELS_VAL)"; exit 1; }
           # ── reclaim disk: delete ONLY the old wh40k work dir ────────────────────
           echo "old _work* under $OLD:"
           sudo -n du -sh "$OLD"/_work* 2>/dev/null || true
