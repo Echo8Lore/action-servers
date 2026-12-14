@@ -1,0 +1,169 @@
+name: Runner Move OPS-143
+
+# OPS-143 (operator order 2026-12-14: "move vps-ci-runner-01 and personal-fieldkit-01
+# on ovh-staging from wl_admin to the runner account, the same way you moved
+# wh40k-runner-01: one runner at a time, CI green on each before the next").
+# Same rails as the wh40k pilot (runner-move-wh40k-01.yml, OPS-109):
+#   - typed confirm input must be exactly the runner name being moved
+#   - install-dir identity check: the OLD dir's .runner must name that runner
+#   - idle check: no Runner.Worker process anywhere on the box (OPS-74)
+#   - busy=false checked from GaragePC before dispatch (evidence on OPS-143)
+#   - labels read from fleet/inventory.yml at dispatch time, never hardcoded (OPS-316)
+#   - after registration: unit User=runner, no sudo as the job user, .labels verified
+#
+# Differences from the pilot, per runner (the reason this is its own file):
+#   vps-ci-runner-01 (Weapons_Lore): OLD install is the nested legacy tree
+#     /home/wl_admin/actions-runner/runners/wl-runner — the parent tree also
+#     holds the dead wh40k install and must never be touched beyond the
+#     wl-runner subdir. Old _work* deleted; dead install tree stays (a later
+#     ticket decides, same note as the pilot).
+#   personal-fieldkit-01 (FieldKit): ALREADY at /opt/runners/repo-...-01 but
+#     still User=wl_admin. Its target dir equals its current dir, so the old
+#     tree is removed after uninstall (register-runner.sh skips the download
+#     when config.sh exists, which would leave wl_admin-owned files under a
+#     runner-owned service; a clean dir gives a fresh, fully-chowned install).
+#
+# Registration tokens arrive via repo secrets minted fresh by EDI right before
+# dispatch (~1h life) and deleted right after; never in inputs, files, or logs.
+# Wiring as the other fleet workflows (OPS-33): hosted runner, per-host
+# secrets, pinned keys via fleet/pinned-ssh.sh. No agent holds an SSH key.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'vps-ci-runner-01 | personal-fieldkit-01'
+        required: true
+      confirm:
+        description: 'Type the runner name to confirm the move'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-move-ops143
+  cancel-in-progress: false
+
+jobs:
+  move:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            fleet
+            runners
+      - name: Move the runner to the runner account on ovh-staging
+        env:
+          RUNNER_TO_MOVE: ${{ inputs.runner }}
+          CONFIRM: ${{ inputs.confirm }}
+          WEAP_TOKEN: ${{ secrets.WEAPONS_LORE_RUNNER_REG_TOKEN }}
+          FK_TOKEN: ${{ secrets.FIELDKIT_RUNNER_REG_TOKEN }}
+          HOST_ID: ovh-staging
+          SSH_HOST: ${{ secrets.DEVOPS_VPS_HOST }}
+          SSH_USER: ${{ secrets.DEVOPS_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.DEVOPS_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "$RUNNER_TO_MOVE" ] || { echo "::error::confirm input must exactly match the runner input"; exit 1; }
+          # ── per-runner case table ─────────────────────────────────────────
+          case "$RUNNER_TO_MOVE" in
+            vps-ci-runner-01)
+              OLD=/home/wl_admin/actions-runner/runners/wl-runner
+              UNIT=actions.runner.Echo8Lore-Weapons_Lore.vps-ci-runner-01.service
+              SCOPE=repo; TARGET=Echo8Lore/Weapons_Lore
+              TOKEN="$WEAP_TOKEN"
+              OLD_TREE_MODE=keep   # pilot note: dead tree stays, later ticket decides
+              ;;
+            personal-fieldkit-01)
+              OLD=/opt/runners/repo-ResearchMonkey-FieldKit-personal-fieldkit-01
+              UNIT=actions.runner.ResearchMonkey-FieldKit.personal-fieldkit-01.service
+              SCOPE=repo; TARGET=ResearchMonkey/FieldKit
+              TOKEN="$FK_TOKEN"
+              OLD_TREE_MODE=remove # dir == target dir: remove for a clean chown
+              ;;
+            *) echo "::error::runner input must be vps-ci-runner-01 or personal-fieldkit-01"; exit 1 ;;
+          esac
+          [ -n "$TOKEN" ] || { echo "::error::registration token secret for $RUNNER_TO_MOVE is not set (mint: gh api -X POST repos/$TARGET/actions/runners/registration-token)"; exit 1; }
+          [ -n "$SSH_HOST" ] || { echo "::error::staging SSH secrets not configured"; exit 1; }
+          # ── labels from the inventory SSOT (OPS-316 pattern) ───────────────
+          LABELS=$(python3 - "$RUNNER_TO_MOVE" <<'PY'
+          import re, sys
+          name = sys.argv[1]
+          t = open('fleet/inventory.yml').read()
+          m = re.search(r'- name: %s\b.*?(?=\n  - name: |\Z)' % re.escape(name), t, re.S)
+          assert m, '%s block not found in fleet/inventory.yml' % name
+          lm = re.search(r'labels:\s*\[(.*?)\]', m.group(0))
+          assert lm, 'labels line not found in the %s block' % name
+          labels = [x.strip() for x in lm.group(1).split(',') if x.strip()]
+          assert 'self-hosted' in labels, 'self-hosted missing from %s labels in fleet/inventory.yml' % name
+          assert len(labels) >= 3, '%s has fewer than 3 labels in fleet/inventory.yml' % name
+          print(','.join(labels))
+          PY
+          ) || { echo "::error::label extraction from fleet/inventory.yml failed (OPS-316 SSOT rule)"; exit 1; }
+          echo "labels from fleet/inventory.yml: $LABELS"
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          scp -O "${PINNED_SSH_OPTS[@]}" runners/register-runner.sh "$SSH_USER@$SSH_HOST:/tmp/register-runner.sh.$$" || { echo "::error::scp of register-runner.sh failed"; exit 1; }
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" bash -s -- /tmp/register-runner.sh.$$ "$RUNNER_TO_MOVE" "$TOKEN" "$LABELS" "$OLD" "$UNIT" "$SCOPE" "$TARGET" "$OLD_TREE_MODE" <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -euo pipefail
+          SCRIPT="$1"; NAME="$2"; TOKEN="$3"; LABELS="$4"; OLD="$5"; UNIT="$6"; SCOPE="$7"; TARGET="$8"; OLD_TREE_MODE="$9"
+          # ── safety rail 1: the old install really is this runner's ──────────
+          sudo -n test -f "$OLD/.runner" || { echo "MOVE-ABORT: $OLD/.runner not found"; exit 1; }
+          sudo -n grep -q '"agentName":"'"$NAME"'"' "$OLD/.runner" 2>/dev/null \
+            || sudo -n grep -q "$NAME" "$OLD/.runner" \
+            || { echo "MOVE-ABORT: $OLD/.runner does not name $NAME"; exit 1; }
+          echo "rail1 ok: $OLD is $NAME's install"
+          # ── safety rail 2: no live job anywhere on the box ──────────────────
+          n=$(pgrep -c -x Runner.Worker 2>/dev/null || true); n=${n:-0}
+          [ "$n" = "0" ] || { echo "MOVE-ABORT: $n Runner.Worker process(es) running (a job is live)"; exit 1; }
+          echo "rail2 ok: box idle"
+          # ── stop + uninstall the old service ────────────────────────────────
+          sudo -n systemctl stop "$UNIT" 2>/dev/null || true
+          sudo -n bash -c "cd '$OLD' && ./svc.sh uninstall" || true
+          echo "old service uninstalled"
+          # ── reclaim: work dirs always; install tree per OLD_TREE_MODE ───────
+          echo "old _work* under $OLD:"
+          sudo -n du -sh "$OLD"/_work* 2>/dev/null || true
+          sudo -n rm -rf -- "$OLD"/_work* 2>/dev/null || true
+          if [ "$OLD_TREE_MODE" = remove ]; then
+            sudo -n rm -rf -- "$OLD"
+            echo "removed old tree $OLD (target dir == old dir: clean-install mode)"
+          else
+            echo "old install tree kept (pilot note: later ticket decides)"
+          fi
+          # ── register fresh as the runner account ────────────────────────────
+          sudo -n mv "$SCRIPT" /tmp/register-runner.sh.move && sudo -n bash /tmp/register-runner.sh.move \
+            --scope "$SCOPE" --target "$TARGET" \
+            --name "$NAME" \
+            --labels "$LABELS" \
+            --token "$TOKEN"
+          sudo -n rm -f /tmp/register-runner.sh.move
+          # ── verify on the box ───────────────────────────────────────────────
+          u=$(sudo -n systemctl show -p User --value "$UNIT"); u=${u:-root}
+          [ "$u" = "runner" ] || { echo "MOVE-ABORT: unit User=$u, expected runner"; exit 1; }
+          if sudo -n -u runner sudo -n true 2>/dev/null; then
+            echo "MOVE-ABORT: the job user can still sudo"; exit 1
+          fi
+          echo "verified: unit User=runner; runner has no sudo"
+          # ── verify the SSOT labels actually registered (OPS-316 pattern) ───
+          SLUG="${TARGET//\//-}"
+          RUNNER_DIR=/opt/runners/${SCOPE}-${SLUG}-${NAME}
+          sudo -n test -f "$RUNNER_DIR/.labels" || { echo "MOVE-ABORT: $RUNNER_DIR/.labels not found"; exit 1; }
+          IFS=',' read -ra WANT <<< "$LABELS"
+          for lab in "${WANT[@]}"; do
+            sudo -n grep -qx "$lab" "$RUNNER_DIR/.labels" \
+              || { echo "MOVE-ABORT: label '$lab' missing from $RUNNER_DIR/.labels"; exit 1; }
+          done
+          echo "verified: all SSOT labels present in $RUNNER_DIR/.labels"
+          echo "MOVE-OK: $NAME now runs as runner under /opt/runners/"
+          REMOTE
+          rm -f "$RUNNER_TEMP/key"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"
