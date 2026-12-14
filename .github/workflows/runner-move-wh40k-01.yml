@@ -5,7 +5,11 @@ name: Runner Move wh40k-runner-01
 # GO 2026-12-13 "move wh40k-runner-01 to the runner account via the workflow path"):
 # moves wh40k-runner-01 from wl_admin's home (/home/wl_admin/actions-runner) to the
 # runner account under /opt/runners/, re-registered fresh (register-runner.sh --replace
-# semantics; same unit name, so fleet/inventory.yml is unchanged) with the same labels.
+# semantics; same unit name, so fleet/inventory.yml is unchanged) with the labels read
+# from fleet/inventory.yml at dispatch time — never hardcoded here. The 2026-12-13 move
+# ran from a hardcoded 6-label list, silently dropped the wh40k-runner-01 pin label,
+# and every wh40k 'data' job (WH-241 pin requires that exact label) queued
+# indefinitely behind it (OPS-316).
 #
 # Safety rails, all abort before any change:
 #   - the typed confirm input must be exactly 'wh40k-runner-01'
@@ -62,15 +66,32 @@ jobs:
           [ "$CONFIRM" = "wh40k-runner-01" ] || { echo "::error::confirm input must be exactly wh40k-runner-01"; exit 1; }
           [ -n "$TOKEN" ]  || { echo "::error::WH40K_RUNNER_REG_TOKEN secret is not set (mint one: gh api -X POST repos/ResearchMonkey/warhammer-40k-database/actions/runners/registration-token)"; exit 1; }
           [ -n "$SSH_HOST" ] || { echo "::error::STAGING SSH secrets not configured"; exit 1; }
+          # Labels come from the inventory SSOT, never hardcoded (OPS-316). The
+          # pre-flight assert doubles as SSOT drift detection: if the pin label is
+          # ever missing from fleet/inventory.yml itself, abort before touching the
+          # runner rather than re-registering a mis-labeled one.
+          LABELS=$(python3 - <<'PY'
+          import re
+          t = open('fleet/inventory.yml').read()
+          m = re.search(r'- name: wh40k-runner-01\b.*?(?=\n  - name: |\Z)', t, re.S)
+          assert m, 'wh40k-runner-01 block not found in fleet/inventory.yml'
+          lm = re.search(r'labels:\s*\[(.*?)\]', m.group(0))
+          assert lm, 'labels line not found in the wh40k-runner-01 block'
+          labels = [x.strip() for x in lm.group(1).split(',') if x.strip()]
+          assert 'wh40k-runner-01' in labels, 'pin label wh40k-runner-01 missing from fleet/inventory.yml'
+          print(','.join(labels))
+          PY
+          ) || { echo "::error::label extraction from fleet/inventory.yml failed — the SSOT must carry the pin label (OPS-316)"; exit 1; }
+          echo "labels from fleet/inventory.yml: $LABELS"
           source fleet/pinned-ssh.sh
           printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
           chmod 600 "$RUNNER_TEMP/key"
           pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
           scp -O "${PINNED_SSH_OPTS[@]}" runners/register-runner.sh "$SSH_USER@$SSH_HOST:/tmp/register-runner.sh.$$" || { echo "::error::scp of register-runner.sh failed"; exit 1; }
           rc=0
-          ssh "${PINNED_SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" bash -s -- /tmp/register-runner.sh.$$ "$TOKEN" <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          ssh "${PINNED_SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" bash -s -- /tmp/register-runner.sh.$$ "$TOKEN" "$LABELS" <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
           set -euo pipefail
-          SCRIPT="$1"; TOKEN="$2"
+          SCRIPT="$1"; TOKEN="$2"; LABELS="$3"
           OLD=/home/wl_admin/actions-runner
           UNIT=actions.runner.ResearchMonkey-warhammer-40k-database.wh40k-runner-01.service
           # ── safety rail 1: the old install really is wh40k-runner-01's ──────────
@@ -87,11 +108,12 @@ jobs:
           sudo -n systemctl stop "$UNIT" 2>/dev/null || true
           cd "$OLD" && sudo -n ./svc.sh uninstall
           echo "old service uninstalled"
-          # ── register fresh as the runner account (same unit name, same labels) ──
+          # ── register fresh as the runner account (same unit name, labels from the
+          # inventory SSOT passed in as $LABELS — OPS-316) ────────────────────────
           sudo -n mv "$SCRIPT" /tmp/register-runner.sh.move && sudo -n bash /tmp/register-runner.sh.move \
             --scope repo --target ResearchMonkey/warhammer-40k-database \
             --name wh40k-runner-01 \
-            --labels self-hosted,Linux,X64,vps,ci-runner,warhammer \
+            --labels "$LABELS" \
             --token "$TOKEN"
           sudo -n rm -f /tmp/register-runner.sh.move
           # ── verify on the box ───────────────────────────────────────────────────
@@ -101,6 +123,16 @@ jobs:
             echo "MOVE-ABORT: the job user can still sudo"; exit 1
           fi
           echo "verified: unit User=runner; runner has no sudo"
+          # ── verify the pin label actually registered (OPS-316) ─────────────────
+          # .labels is what config.sh was invoked with — the earliest on-box proof
+          # that the SSOT labels survived the re-registration. A loud MOVE-ABORT
+          # beats a silently mis-registered runner: the pin is restorable via the
+          # API while this run goes red and gets seen.
+          RUNNER_DIR=/opt/runners/repo-ResearchMonkey-warhammer-40k-database-wh40k-runner-01
+          sudo -n test -f "$RUNNER_DIR/.labels" || { echo "MOVE-ABORT: $RUNNER_DIR/.labels not found"; exit 1; }
+          sudo -n grep -q 'wh40k-runner-01' "$RUNNER_DIR/.labels" \
+            || { echo "MOVE-ABORT: pin label wh40k-runner-01 missing from $RUNNER_DIR/.labels"; exit 1; }
+          echo "verified: pin label wh40k-runner-01 present in $RUNNER_DIR/.labels"
           # ── reclaim disk: delete ONLY the old wh40k work dir ────────────────────
           echo "old _work* under $OLD:"
           sudo -n du -sh "$OLD"/_work* 2>/dev/null || true
