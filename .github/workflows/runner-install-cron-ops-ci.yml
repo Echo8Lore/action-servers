@@ -1,0 +1,157 @@
+name: Runner Install cron-ops-ci
+
+# OPS-327 (operator: "work ops-327", 2026-12-16): steps 1-2 — install the
+# cron-ops-ci self-hosted runner for ResearchMonkey/cron-ops on CI-2
+# (ovh-devops-001), as a systemctl --user service of a NEW lingering
+# unprivileged user (cronops-ci), plus that box's base tool set per the
+# ticket: jq, python3-yaml, the standard GNU/util-linux/procps/openssl set,
+# Node 24 (OPS-109 fleet ruling) and Playwright + Chromium for the merge-gate
+# page checks. CI-1 was rejected: its disk is over the 85% fleet threshold
+# (runner-health check-disk leg failing today).
+#
+# The registration token travels via the CRONOPS_RUNNER_REG_TOKEN repo secret
+# (minted fresh by EDI right before dispatch, deleted after; ~1h life).
+# NOT done here: step 3, the AGENT_OPS_READ_TOKEN secret (a fine-grained PAT
+# is web-UI-only to create — stays with the operator), and the end-to-end
+# merge-gate run, which needs that token to check out the private agent-ops
+# repo.
+#
+# Wiring per the fleet contract (OPS-33): hosted runner, DEVOPS001_* secrets,
+# pinned keys via fleet/pinned-ssh.sh. No agent holds fleet SSH (OPS-28/33).
+# Preflight aborts before any change: systemd >= 249, cgroup v2, /tmp not
+# noexec, disk under 85%, runner not already installed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type cron-ops-ci to confirm'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-install-cron-ops-ci
+  cancel-in-progress: false
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet
+      - name: Install cron-ops-ci runner on ovh-devops-001
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          TOKEN: ${{ secrets.CRONOPS_RUNNER_REG_TOKEN }}
+          HOST_ID: ovh-devops-001
+          SSH_HOST: ${{ secrets.DEVOPS001_VPS_HOST }}
+          SSH_USER: ${{ secrets.DEVOPS001_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.DEVOPS001_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "cron-ops-ci" ] || { echo "::error::confirm input must be exactly cron-ops-ci"; exit 1; }
+          [ -n "$TOKEN" ] || { echo "::error::CRONOPS_RUNNER_REG_TOKEN secret is not set (mint: gh api -X POST repos/ResearchMonkey/cron-ops/actions/runners/registration-token)"; exit 1; }
+          [ -n "$SSH_HOST" ] || { echo "::error::DEVOPS001 SSH secrets not configured"; exit 1; }
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$TOKEN" <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -euo pipefail
+          TOKEN="$1"
+          RU=cronops-ci
+          RH=/home/cronops-ci
+
+          echo "== preflight"
+          V=$(systemctl --version | head -1 | awk '{print $2}')
+          [ "$V" -ge 249 ] || { echo "INSTALL-ABORT: systemd $V < 249 (ticket requires >= 249)"; exit 1; }
+          CG=$(stat -fc %T /sys/fs/cgroup)
+          [ "$CG" = "cgroup2fs" ] || { echo "INSTALL-ABORT: cgroup v1 ($CG), ticket requires v2"; exit 1; }
+          OPTS=",$(findmnt -n -o OPTIONS /tmp 2>/dev/null || findmnt -n -o OPTIONS /),"
+          case "$OPTS" in *,noexec,*) echo "INSTALL-ABORT: /tmp is noexec (merge-gate needs exec there)"; exit 1;; esac
+          PC=$(df --output=pcent / | tail -1 | tr -dc '0-9')
+          [ "$PC" -lt 85 ] || { echo "INSTALL-ABORT: disk ${PC}% >= 85 fleet threshold"; exit 1; }
+          echo "preflight ok: systemd $V, cgroup2, /tmp exec ok, disk ${PC}%"
+
+          echo "== user + linger"
+          id "$RU" &>/dev/null || sudo -n useradd -m -s /bin/bash "$RU"
+          sudo -n loginctl enable-linger "$RU"
+          for G in sudo docker adm; do sudo -n gpasswd -d "$RU" "$G" 2>/dev/null || true; done
+          RUID=$(id -u "$RU")
+          sudo -u "$RU" env XDG_RUNTIME_DIR=/run/user/"$RUID" systemctl --user is-active cron-ops-ci.service 2>/dev/null \
+            && { echo "INSTALL-ABORT: cron-ops-ci.service already active"; exit 1; } || true
+
+          echo "== base tools"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y -qq jq python3 python3-yaml git flock util-linux procps openssl ca-certificates curl tar gzip >/dev/null
+          [ "$(dpkg -s jq 2>/dev/null | grep -c 'ok installed')" -ge 1 ] || { echo "INSTALL-ABORT: jq missing"; exit 1; }
+          python3 -c "import yaml; print('python3-yaml ok', yaml.__version__)"
+
+          echo "== node 24 (OPS-109 fleet line)"
+          if ! command -v node >/dev/null 2>&1 || [[ "$(node -v)" != v24* ]]; then
+            curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -n bash - >/dev/null
+            sudo -n apt-get install -y -qq nodejs >/dev/null
+          fi
+          echo "node: $(node -v), npm: $(npm -v)"
+
+          echo "== playwright + chromium (as $RU)"
+          sudo -n apt-get install -y -qq libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 \
+            libpango-1.0-0 libcairo2 >/dev/null 2>&1 || true
+          sudo -u "$RU" bash -c "cd $RH && { [ -f package.json ] || npm init -y >/dev/null 2>&1; }; \
+            npm install --no-fund --no-audit playwright >/dev/null 2>&1; \
+            npx --yes playwright install chromium" || { echo "INSTALL-ABORT: playwright/chromium install failed"; exit 1; }
+          sudo -u "$RU" bash -c "ls -d $RH/.cache/ms-playwright/chromium*/chrome-linux/chrome" >/dev/null 2>&1 \
+            || { echo "INSTALL-ABORT: chromium binary missing from cache"; exit 1; }
+          echo "chromium cached for $RU"
+
+          echo "== runner tarball (latest, the fleet pattern)"
+          VER=$(curl -s https://api.github.com/repos/actions/runner/releases/latest | jq -r '.tag_name' | sed 's/^v//')
+          sudo -u "$RU" bash -c "mkdir -p $RH/runner && cd $RH/runner && { [ -f ./config.sh ] || { \
+            curl -sL https://github.com/actions/runner/releases/download/v$VER/actions-runner-linux-x64-$VER.tar.gz -o t.tar.gz && \
+            tar xzf t.tar.gz && rm -f t.tar.gz; }; }" || { echo "INSTALL-ABORT: tarball download failed"; exit 1; }
+
+          echo "== configure against ResearchMonkey/cron-ops"
+          sudo -u "$RU" bash -c "cd $RH/runner && ./config.sh --url https://github.com/ResearchMonkey/cron-ops \
+            --token '$TOKEN' --name cron-ops-ci-01 --labels self-hosted,Linux,X64,cron-ops-ci \
+            --work $RH/work --unattended --replace" || { echo "INSTALL-ABORT: config.sh failed (token expired?)"; exit 1; }
+
+          echo "== user unit"
+          sudo -u "$RU" mkdir -p "$RH/.config/systemd/user"
+          cat > /tmp/ci-unit <<'UNIT'
+          [Unit]
+          Description=GitHub Actions runner (cron-ops-ci, OPS-327)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          Environment=HOME=/home/cronops-ci
+          Environment=XDG_RUNTIME_DIR=/run/user/RUIDX
+          ExecStart=/home/cronops-ci/runner/bin/Runner.Listener run
+          Restart=always
+          KillSignal=SIGINT
+          TimeoutStopSec=5min
+
+          [Install]
+          WantedBy=default.target
+          UNIT
+          sed -i "s/RUIDX/$RUID/" /tmp/ci-unit
+          sudo -n install -o "$RU" -g "$RU" -m 0644 /tmp/ci-unit "$RH/.config/systemd/user/cron-ops-ci.service"
+          rm -f /tmp/ci-unit
+          sudo -u "$RU" env XDG_RUNTIME_DIR=/run/user/"$RUID" systemctl --user daemon-reload
+          sudo -u "$RU" env XDG_RUNTIME_DIR=/run/user/"$RUID" systemctl --user enable --now cron-ops-ci.service
+          sleep 8
+          ST=$(sudo -u "$RU" env XDG_RUNTIME_DIR=/run/user/"$RUID" systemctl --user is-active cron-ops-ci.service)
+          [ "$ST" = "active" ] || { echo "INSTALL-ABORT: unit is $ST"; exit 1; }
+          echo "INSTALL-OK: cron-ops-ci.service active as $RU (uid $RUID), runner v$VER, labels self-hosted,Linux,X64,cron-ops-ci"
+          REMOTE
+          rm -f "$RUNNER_TEMP/key"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"
