@@ -1,0 +1,80 @@
+name: Runner Unstick wh40k-runner-01
+
+# 2026-12-16, operator-directed: wh40k-runner-01 wedged busy with NO in-progress run
+# (the last real run 49835512116 completed SUCCESS at 17:07:49Z). A hung Runner.Worker
+# process survived a service stop — runner units use KillMode=process, so systemd
+# stops only the listener while a detached worker keeps GitHub's busy flag set and
+# the 7 queued CI runs pile up behind it. runner-restart.yml alone cannot clear this
+# (its run 49861563341 failed exit 3 for exactly this reason).
+#
+# This one-off: stop the unit, kill ONLY worker/listener processes belonging to
+# wh40k-runner-01's install dir (/opt/runners/repo-ResearchMonkey-warhammer-40k-database-
+# wh40k-runner-01 — post-OPS-109 path), never a bare pkill (this box hosts
+# vps-ci-runner-01 and personal-fieldkit-01/03 too), then start the unit and verify.
+# Read-only wrt everything else. Wiring per the fleet contract (OPS-33).
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type wh40k-runner-01 to confirm'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-unstick-wh40k-01
+  cancel-in-progress: false
+
+jobs:
+  unstick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet
+      - name: Unstick wh40k-runner-01 on ovh-staging
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          HOST_ID: ovh-staging
+          SSH_HOST: ${{ secrets.DEVOPS_VPS_HOST }}
+          SSH_USER: ${{ secrets.DEVOPS_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.DEVOPS_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "wh40k-runner-01" ] || { echo "::error::confirm input must be exactly wh40k-runner-01"; exit 1; }
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -euo pipefail
+          UNIT=actions.runner.ResearchMonkey-warhammer-40k-database.wh40k-runner-01.service
+          RD=/opt/runners/repo-ResearchMonkey-warhammer-40k-database-wh40k-runner-01
+          echo "== stop the unit"
+          sudo -n systemctl stop "$UNIT" 2>/dev/null || true
+          echo "== stray processes under $RD (workers/listeners only, never other runners')"
+          STRAYS=$(pgrep -f 'Runner.Worker|Runner.Listener' 2>/dev/null | while read -r p; do
+            d=$(readlink "/proc/$p/cwd" 2>/dev/null || tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)
+            [ -n "$d" ] && [ "${d#"$RD"}" != "$d" ] && echo "$p"
+          done || true)
+          if [ -n "${STRAYS:-}" ]; then
+            echo "$STRAYS" | tr '\n' ' ' | sed 's/^/killing: /'
+            echo "$STRAYS" | xargs -r sudo -n kill -9 2>/dev/null || true
+          else
+            echo "no stray processes under $RD"
+          fi
+          echo "== start the unit"
+          sudo -n systemctl start "$UNIT"
+          sleep 8
+          ST=$(sudo -n systemctl is-active "$UNIT")
+          [ "$ST" = "active" ] || { echo "UNSTICK-ABORT: unit is $ST"; sudo -n journalctl -u "$UNIT" -n 8 --no-pager 2>/dev/null || true; exit 1; }
+          echo "UNSTICK-OK: unit active, strays cleared; busy flag clears on the listener's next session handshake"
+          REMOTE
+          rm -f "$RUNNER_TEMP/key"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"
