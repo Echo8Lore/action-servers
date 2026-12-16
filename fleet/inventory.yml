@@ -80,3 +80,17 @@ runners:
     target: ResearchMonkey/warhammer-40k-database
     labels: [self-hosted, Linux, X64, vps, ci-runner, warhammer, wh40k-runner-02]
     systemd_unit: actions.runner.ResearchMonkey-warhammer-40k-database.wh40k-runner-02.service
+
+  # OPS-327: the cron-ops merge-gate runner (OPS-321). Unlike every entry above
+  # this is a systemctl --USER service of the lingering unprivileged user
+  # cronops-ci — so it has NO systemd_unit here: it is not a system unit, the
+  # unit-drift check only maps entries that have one, and runner-restart's
+  # system-unit path does not apply. If it ever needs a restart:
+  #   sudo -u cronops-ci env XDG_RUNTIME_DIR=/run/user/$(id -u cronops-ci) \
+  #     systemctl --user restart cron-ops-ci.service
+  # Online state is still checked by the monitor like any other runner.
+  - name: cron-ops-ci-01
+    host: ovh-devops-001
+    scope: repo
+    target: ResearchMonkey/cron-ops
+    labels: [self-hosted, Linux, X64, cron-ops-ci]
