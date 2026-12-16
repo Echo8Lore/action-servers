@@ -89,7 +89,8 @@ jobs:
           echo "== base tools"
           sudo -n apt-get update -q -o DPkg::Lock::Timeout=90 2>&1 | tail -2 || true
           sudo -n apt-get install -y -q -o DPkg::Lock::Timeout=90 \
-            jq python3 python3-yaml git flock util-linux procps openssl ca-certificates curl tar gzip 2>&1 | tail -3
+            jq python3 python3-yaml git util-linux procps openssl ca-certificates curl tar gzip 2>&1 | tail -3
+          command -v flock >/dev/null || { echo "INSTALL-ABORT: flock missing (util-linux)"; exit 1; }
           [ "$(dpkg -s jq 2>/dev/null | grep -c 'ok installed')" -ge 1 ] || { echo "INSTALL-ABORT: jq missing"; exit 1; }
           python3 -c "import yaml; print('python3-yaml ok', yaml.__version__)"
 
