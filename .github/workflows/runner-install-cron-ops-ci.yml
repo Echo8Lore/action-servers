@@ -87,22 +87,23 @@ jobs:
             && { echo "INSTALL-ABORT: cron-ops-ci.service already active"; exit 1; } || true
 
           echo "== base tools"
-          sudo -n apt-get update -qq
-          sudo -n apt-get install -y -qq jq python3 python3-yaml git flock util-linux procps openssl ca-certificates curl tar gzip >/dev/null
+          sudo -n apt-get update -q -o DPkg::Lock::Timeout=90 2>&1 | tail -2 || true
+          sudo -n apt-get install -y -q -o DPkg::Lock::Timeout=90 \
+            jq python3 python3-yaml git flock util-linux procps openssl ca-certificates curl tar gzip 2>&1 | tail -3
           [ "$(dpkg -s jq 2>/dev/null | grep -c 'ok installed')" -ge 1 ] || { echo "INSTALL-ABORT: jq missing"; exit 1; }
           python3 -c "import yaml; print('python3-yaml ok', yaml.__version__)"
 
           echo "== node 24 (OPS-109 fleet line)"
           if ! command -v node >/dev/null 2>&1 || [[ "$(node -v)" != v24* ]]; then
-            curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -n bash - >/dev/null
-            sudo -n apt-get install -y -qq nodejs >/dev/null
+            curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -n bash - >/dev/null 2>&1
+            sudo -n apt-get install -y -q -o DPkg::Lock::Timeout=90 nodejs 2>&1 | tail -2
           fi
           echo "node: $(node -v), npm: $(npm -v)"
 
           echo "== playwright + chromium (as $RU)"
-          sudo -n apt-get install -y -qq libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+          sudo -n apt-get install -y -q -o DPkg::Lock::Timeout=90 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
             libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 \
-            libpango-1.0-0 libcairo2 >/dev/null 2>&1 || true
+            libpango-1.0-0 libcairo2 2>&1 | tail -2 || true
           sudo -u "$RU" bash -c "cd $RH && { [ -f package.json ] || npm init -y >/dev/null 2>&1; }; \
             npm install --no-fund --no-audit playwright >/dev/null 2>&1; \
             npx --yes playwright install chromium" || { echo "INSTALL-ABORT: playwright/chromium install failed"; exit 1; }
