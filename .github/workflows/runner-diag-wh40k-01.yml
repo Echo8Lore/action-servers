@@ -1,0 +1,58 @@
+name: Runner Diag wh40k-runner-01
+
+# Read-only diagnostic, 2026-12-16: wh40k-runner-01 reports online + busy=false, but
+# 9 queued CI runs (data/tour jobs whose labels it satisfies) are not being acquired.
+# This workflow only READS: journal tail, unit status, listener process state, and
+# the runner's own _diag log listing. Nothing is changed on the box.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner-diag-wh40k-01
+  cancel-in-progress: false
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet
+      - name: Read-only diagnostics on ovh-staging
+        env:
+          HOST_ID: ovh-staging
+          SSH_HOST: ${{ secrets.DEVOPS_VPS_HOST }}
+          SSH_USER: ${{ secrets.DEVOPS_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.DEVOPS_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -u
+          UNIT=actions.runner.ResearchMonkey-warhammer-40k-database.wh40k-runner-01.service
+          RD=/opt/runners/repo-ResearchMonkey-warhammer-40k-database-wh40k-runner-01
+          echo "== unit status"
+          sudo -n systemctl is-active "$UNIT"; sudo -n systemctl status "$UNIT" --no-pager -n 0 2>/dev/null | sed -n '1,4p'
+          echo "== journal tail (last 25 lines)"
+          sudo -n journalctl -u "$UNIT" -n 25 --no-pager 2>/dev/null | tail -25
+          echo "== listener/worker processes"
+          pgrep -af 'Runner.Listener|Runner.Worker' 2>/dev/null | head -6 || echo "(none)"
+          echo "== runner _diag logs (last 6, newest last)"
+          sudo -n ls -lt "$RD/_diag" 2>/dev/null | head -7
+          echo "== newest listener log tail"
+          N=$(sudo -n ls -t "$RD/_diag" 2>/dev/null | grep -i 'Worker\|Runner' | head -1)
+          [ -n "$N" ] && sudo -n tail -n 15 "$RD/_diag/$N" 2>/dev/null | sed 's/[A-Za-z0-9+/=]\{40,\}/<redacted>/g' | tail -15
+          REMOTE
+          rm -f "$RUNNER_TEMP/key"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"
