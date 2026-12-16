@@ -103,12 +103,12 @@ jobs:
 
           echo "== playwright + chromium (as $RU)"
           sudo -n apt-get install -y -q -o DPkg::Lock::Timeout=90 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
-            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 \
             libpango-1.0-0 libcairo2 2>&1 | tail -2 || true
           sudo -u "$RU" bash -c "cd $RH && { [ -f package.json ] || npm init -y >/dev/null 2>&1; }; \
             npm install --no-fund --no-audit playwright >/dev/null 2>&1; \
             npx --yes playwright install chromium" || { echo "INSTALL-ABORT: playwright/chromium install failed"; exit 1; }
-          sudo -u "$RU" bash -c "ls -d $RH/.cache/ms-playwright/chromium*/chrome-linux/chrome" >/dev/null 2>&1 \
+          sudo -u "$RU" bash -c "ls -d $RH/.cache/ms-playwright/chromium*/chrome-linux*/chrome" >/dev/null 2>&1 \
             || { echo "INSTALL-ABORT: chromium binary missing from cache"; exit 1; }
           echo "chromium cached for $RU"
 
