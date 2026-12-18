@@ -1,0 +1,108 @@
+name: Runner Job Cleanup OPS-348
+
+# Operator-ordered 2026-12-18: install the age-gated job-completion cleanup hook
+# on the CI runner boxes and change the fleet disk threshold to 70%. Dry-run by
+# default, typed confirmation for apply, pinned SSH, an idle-box check before
+# writes, and read-back/active-unit verification. No sudoers or reboot changes.
+# Run one host at a time.
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: 'CI runner host'
+        required: true
+        type: choice
+        options: [ovh-staging, ovh-devops-001]
+      apply:
+        description: 'Install the hook and restart affected runners (false = read-only plan)'
+        required: true
+        type: boolean
+        default: false
+      confirm:
+        description: 'Type OPS-348 to confirm'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: runner-job-cleanup-ops348
+  cancel-in-progress: false
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      config: ${{ steps.config.outputs.config }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet
+      - name: Resolve the host's inventory configuration
+        id: config
+        env:
+          HOST_ID: ${{ inputs.host }}
+        run: |
+          set -euo pipefail
+          yq -o=json '.' fleet/inventory.yml | jq -c --arg host "$HOST_ID" \
+            '{prefix: (.hosts[] | select(.id == $host) | .ssh_secret_prefix), runners: [.runners[] | select(.host == $host) | {name, systemd_unit}]}' \
+            > "$RUNNER_TEMP/host.json"
+          jq -e '.prefix != null and (.runners | length > 0)' "$RUNNER_TEMP/host.json" >/dev/null
+          {
+            echo 'config<<EOF'
+            cat "$RUNNER_TEMP/host.json"
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+
+  install:
+    needs: inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            fleet
+            runners
+      - name: Plan or install the OPS-348 job cleanup hook
+        env:
+          HOST_ID: ${{ inputs.host }}
+          APPLY: ${{ inputs.apply }}
+          CONFIRM: ${{ inputs.confirm }}
+          HOST_CONFIG: ${{ needs.inventory.outputs.config }}
+          SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', fromJSON(needs.inventory.outputs.config).prefix)] }}
+          SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', fromJSON(needs.inventory.outputs.config).prefix)] }}
+          SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', fromJSON(needs.inventory.outputs.config).prefix)] }}
+        run: |
+          set -euo pipefail
+          [ "$CONFIRM" = "OPS-348" ] || { echo "::error::confirm must be exactly OPS-348"; exit 1; }
+          [ -n "$SSH_HOST" ] && [ -n "$SSH_USER" ] && [ -n "$SSH_KEY" ] || { echo "::error::fleet SSH secrets not configured"; exit 1; }
+          jq -c '.runners[] | [.name, (.systemd_unit // "")] | @tsv' <<< "$HOST_CONFIG" > "$RUNNER_TEMP/runners.tsv"
+          [ -s "$RUNNER_TEMP/runners.tsv" ] || { echo "::error::no runners for $HOST_ID in fleet/inventory.yml"; exit 1; }
+          awk -F '\t' '{print "planned runner: " $1 " unit=" ($2 == "" ? "user-unit" : $2)}' "$RUNNER_TEMP/runners.tsv"
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          if [ "$APPLY" != "true" ]; then
+            # Plan through stdin: no remote script is copied or written.
+            rc=0
+            ssh "${PINNED_SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" 'bash -s' < runners/ops348-remote-plan.sh 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+            rm -f "$RUNNER_TEMP/key"
+            krc=0
+            pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+            exit "$(( rc || krc ))"
+          fi
+
+          [ "$APPLY" = "true" ] || { echo "::error::invalid apply value"; exit 1; }
+          scp -O "${PINNED_SSH_OPTS[@]}" runners/job-completed-cleanup.sh "$SSH_USER@$SSH_HOST:/tmp/job-completed-cleanup.ops348"
+          scp -O "${PINNED_SSH_OPTS[@]}" runners/ops348-remote-apply.sh "$SSH_USER@$SSH_HOST:/tmp/ops348-remote-apply.sh"
+          scp -O "${PINNED_SSH_OPTS[@]}" "$RUNNER_TEMP/runners.tsv" "$SSH_USER@$SSH_HOST:/tmp/ops348-runners.tsv"
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" 'bash /tmp/ops348-remote-apply.sh /tmp/job-completed-cleanup.ops348 /tmp/ops348-runners.tsv' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          rm -f "$RUNNER_TEMP/key"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"

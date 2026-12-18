@@ -130,8 +130,18 @@ sudo docker system df
 sudo docker builder prune --keep-storage 5g -f        # trim build cache
 sudo docker image prune -a --filter 'until=168h' -f   # remove images >7 days old
 ```
-The monitor warns at 85%. If a host fills repeatedly, tighten the prune schedule or
+The monitor warns at the per-host `disk_threshold` in `fleet/inventory.yml` (70%
+following OPS-348). If a host fills repeatedly, tighten the prune schedule or
 add a second host (see Scaling).
+
+**Per-job cleanup (OPS-348):** `runner-job-cleanup-ops348.yml` installs an
+age-gated `ACTIONS_RUNNER_HOOK_JOB_COMPLETED` hook on the CI runner boxes. It
+runs only after operator confirmation and an idle-box preflight; dry-run is the
+default. The hook removes only old entries owned by the runner service account
+and prunes Docker build cache unused for at least 24 hours; it never deletes
+`RUNNER_TEMP` itself or applies sudoers. Dispatch one host at a time with
+`gh workflow run runner-job-cleanup-ops348.yml -f host=<id> -f confirm=OPS-348`,
+then repeat with `-f apply=true` after reviewing the dry run.
 
 **Runner Disk Clean** (`runner-disk-clean.yml`, OPS-267/OPS-300) clears regenerable
 runner cruft (old runner logs and tool cache, npm/pip caches, CI /tmp scratch older than

@@ -107,6 +107,7 @@ class FleetSshWiring(unittest.TestCase):
         "runner-install-cron-ops-ci.yml": WORKFLOWS / "runner-install-cron-ops-ci.yml",
         "runner-unstick-wh40k-01.yml": WORKFLOWS / "runner-unstick-wh40k-01.yml",
         "runner-diag-wh40k-01.yml": WORKFLOWS / "runner-diag-wh40k-01.yml",
+        "runner-job-cleanup-ops348.yml": WORKFLOWS / "runner-job-cleanup-ops348.yml",
         "collect-host.sh": HERE / "collect-host.sh",
     }
     FLEET_INVENTORY = WORKFLOWS / "fleet-inventory.yml"

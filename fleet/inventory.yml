@@ -10,16 +10,16 @@
 hosts:
   - id: ovh-staging            # OVH "DevOps_Server_002" (vps-8832134f), CI box 1.
     ssh_secret_prefix: DEVOPS
-    disk_threshold: 85
+    disk_threshold: 70          # OPS-348: clean before the former 85% alert fires.
 
   - id: ovh-devops-001         # OVH vps-f8fe5d07 (CI box 2). Despite its old
     ssh_secret_prefix: DEVOPS001  # "WebHosting_Server_001" name it serves no web
-    disk_threshold: 85            # traffic: weaponslore.com's DNS doesn't point at it
+    disk_threshold: 70            # OPS-348: traffic: weaponslore.com's DNS doesn't point at it
                                   # (OPS-28 poll).
 
   - id: hosting-vps            # OVH vps-e0eef96f, the staging web host (weaponslore.com).
     ssh_secret_prefix: HOSTING # Web only: no runners are ever placed here (OPS-17).
-    disk_threshold: 85
+    disk_threshold: 70          # OPS-348: clean before the former 85% alert fires.
 
 # Extra repos queue-watchdog.yml scans for stuck jobs, beyond the repos implied by
 # runners[] (repo targets + every repo of an org target). Their runners are not
