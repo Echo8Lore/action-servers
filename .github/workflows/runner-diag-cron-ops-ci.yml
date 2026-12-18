@@ -1,0 +1,58 @@
+name: Runner Diag cron-ops-ci-01
+
+# OPS-355 read-only diagnosis of cron-ops-ci-01 on ovh-devops-001. This workflow
+# uses the fleet's pinned SSH path and only reads unit state, processes, journals,
+# and existing runner logs. It does not restart services or change the host.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: runner-diag-cron-ops-ci
+  cancel-in-progress: false
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: fleet
+      - name: Read-only diagnostics on ovh-devops-001
+        env:
+          HOST_ID: ovh-devops-001
+          SSH_HOST: ${{ secrets.DEVOPS001_VPS_HOST }}
+          SSH_USER: ${{ secrets.DEVOPS001_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.DEVOPS001_VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$SSH_HOST" ] && [ -n "$SSH_USER" ] && [ -n "$SSH_KEY" ] || { echo "::error::CI-2 SSH secrets not configured"; exit 1; }
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          rc=0
+          ssh "${PINNED_SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          set -u
+          echo '== identity and time'
+          hostname
+          date -u '+%Y-%m-%dT%H:%M:%SZ'
+          echo '== cron-ops user unit'
+          uid=$(id -u cronops-ci)
+          sudo -u cronops-ci env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user is-active cron-ops-ci.service
+          sudo -u cronops-ci env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user show cron-ops-ci.service -p ActiveState -p SubState -p MainPID -p ExecMainStartTimestamp -p FragmentPath -p DropInPaths
+          echo '== runner processes'
+          pgrep -af 'Runner.Listener|Runner.Worker' 2>/dev/null | head -10 || echo '(none)'
+          echo '== system and user journals'
+          sudo -n journalctl --no-pager -n 20 2>/dev/null | tail -20
+          sudo -u cronops-ci env XDG_RUNTIME_DIR="/run/user/$uid" journalctl --user-unit=cron-ops-ci.service --no-pager -n 30 2>/dev/null | tail -30
+          echo '== existing runner log files'
+          sudo -n find /home/cronops-ci/runner/_diag /home/cronops-ci/work/_diag -maxdepth 1 -type f -printf '%TY-%Tm-%TdT%TH:%TM:%TS %p\n' 2>/dev/null | sort -r | head -10
+          REMOTE
+          rm -f "$RUNNER_TEMP/key"
+          krc=0
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || krc=$?
+          exit "$(( rc || krc ))"
