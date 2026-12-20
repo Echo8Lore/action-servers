@@ -374,9 +374,10 @@ step: passwordless sudo and the `Include` line before anything is written,
 `sshd -t` before the reload, and after it `sshd -T` (both must read `no`), a
 fresh key login, and the ticket's no-auth probe (expect `Permission denied
 (publickey)` only). A failure aborts with the host in a known state and pages
-once. CI-2 (ovh-devops-001) was hardened this way 2026-09-27; hosting-vps is
-applied by the operator by hand (no agent SSH there, OPS-28) and is not
-selectable in the workflow.
+once. CI-2 (ovh-devops-001) was hardened this way 2026-09-27. hosting-vps uses
+the existing `HOSTING_VPS_*` Actions secrets and pinned host key; the operator
+must explicitly approve each hosting-vps dispatch. No agent SSH key is stored
+locally (OPS-28).
 
 ## Host key changed
 

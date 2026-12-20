@@ -3,9 +3,9 @@ name: SSH Hardening (OPS-40)
 # OPS-40: disable password + keyboard-interactive SSH auth on a fleet CI box by
 # writing /etc/ssh/sshd_config.d/10-no-passwords.conf (PasswordAuthentication no,
 # KbdInteractiveAuthentication no) and reloading ssh. Dispatch once per host, one
-# host at a time (the concurrency group serializes even simultaneous dispatches);
-# the operator applies hosting-vps by hand (web host, OPS-17/OPS-28 -- that host is
-# deliberately not selectable below).
+# host at a time (the concurrency group serializes even simultaneous dispatches).
+# hosting-vps is included when the operator explicitly approves its SSH change;
+# web-only placement there remains unchanged (OPS-17/OPS-28).
 #
 # The file name matters (operator note 2026-09-27 on OPS-40): cloud-init's
 # /etc/ssh/sshd_config.d/50-cloud-init.conf sets PasswordAuthentication yes and
@@ -41,6 +41,7 @@ on:
         options:
           - ovh-staging
           - ovh-devops-001
+          - hosting-vps
 
 permissions:
   contents: read
