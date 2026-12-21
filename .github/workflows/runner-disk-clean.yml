@@ -186,7 +186,7 @@ jobs:
               for e in "$t"/*; do
                 [ -e "$e" ] || continue
                 if [ -n "$(priv find "$e" -maxdepth 0 -mtime +14 -print 2>/dev/null)" ]; then
-                  SZ=$(priv du -sh "$e" 2>/dev/null | cut -f1)
+                  SZ=$(priv du -sh "$e" 2>/dev/null | cut -f1 || true)
                   echo "cache >14d: $e ($SZ)"
                   if [ "$DRY" != "1" ]; then
                     priv rm -rf -- "$e"
@@ -198,7 +198,7 @@ jobs:
             # npm and pip caches: fully regenerable.
             for c in "$h/.npm/_cacache" "$h/.cache/pip" "$h/.cache/yarn"; do
               if [ -e "$c" ]; then
-                SZ=$(priv du -sh "$c" 2>/dev/null | cut -f1)
+                SZ=$(priv du -sh "$c" 2>/dev/null | cut -f1 || true)
                 echo "cache: $c ($SZ)"
                 if [ "$DRY" != "1" ]; then
                   priv rm -rf -- "$c"
