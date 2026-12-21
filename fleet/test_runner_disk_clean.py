@@ -14,7 +14,6 @@ import os
 import pathlib
 import re
 import subprocess
-import sys
 import tempfile
 import textwrap
 import unittest
@@ -24,12 +23,12 @@ WORKFLOW = HERE.parent / ".github" / "workflows" / "runner-disk-clean.yml"
 
 
 def diagnostic_assignments():
-    """The three diagnostic SZ assignments, exactly as written in the workflow."""
+    """Return (variable, indentation, exact shell body) for every size assignment."""
     text = textwrap.dedent(WORKFLOW.read_text())
-    # Match complete shell assignments rather than merely searching for "|| true".
-    # This rejects a guard in a comment or incorrectly placed inside a pipeline.
+    # Capture the complete assignment so a guard in a comment or incorrectly
+    # placed inside a pipeline cannot pass. Include both SZ and SZ2 tiers.
     return re.findall(
-        r'^(?P<indent>[ ]*)SZ=\$\((?:priv )?(?P<body>.*?)\)$',
+        r'^(?P<indent>[ ]*)(?P<name>SZ2?)=\$\((?P<body>.*)\)$',
         text,
         flags=re.MULTILINE,
     )
@@ -38,29 +37,50 @@ def diagnostic_assignments():
 class RunnerDiskCleanGuardTest(unittest.TestCase):
     def test_all_diagnostic_size_assignments_survive_du_failure(self):
         assignments = diagnostic_assignments()
-        # runner diag, tool/Playwright, npm/pip/yarn, and the pre-existing /tmp tier.
-        # All are diagnostic-only and must tolerate du/xargs disappearing-file races.
-        self.assertGreaterEqual(len(assignments), 3, assignments)
-        self.assertTrue(any("xargs -0 -r du" in body for _, body in assignments))
-        self.assertTrue(any('du -sh "$e"' in body for _, body in assignments))
-        self.assertTrue(any('du -sh "$c"' in body for _, body in assignments))
-        for indent, body in assignments:
-            with self.subTest(body=body):
+        # runner diag, tool/Playwright, npm/pip/yarn, and both /tmp tiers.
+        self.assertEqual(len(assignments), 5, assignments)
+        self.assertTrue(any(name == "SZ2" for _, name, _ in assignments))
+        for indent, name, body in assignments:
+            with self.subTest(assignment=name, body=body):
                 self.assertTrue(body.endswith("|| true"),
                                 "diagnostic assignment must guard the complete pipeline: " + body)
                 with tempfile.TemporaryDirectory() as d:
                     root = pathlib.Path(d)
                     bin_dir = root / "bin"
                     bin_dir.mkdir()
-                    # Execute the workflow's own assignment with a `du` that fails.
-                    # No deletion commands are included in this focused test.
-                    shim = bin_dir / "du"
-                    shim.write_text("#!/bin/bash\nexit 123\n")
-                    shim.chmod(0o755)
-                    script = "set -euo pipefail\n" + indent + body + "\n"
+                    du_log = root / "du-called"
+                    fake_path = root / "vanished-file"
+                    # Execute the workflow's exact assignment, including `priv`.
+                    # These shims only measure; they never delete anything.
+                    (bin_dir / "du").write_text(
+                        "#!/bin/bash\nprintf 'called\\n' >> \"$DU_LOG\"\nexit 123\n"
+                    )
+                    (bin_dir / "find").write_text(
+                        "#!/bin/bash\n"
+                        "for arg in \"$@\"; do\n"
+                        "  if [ \"$arg\" = '-print0' ]; then\n"
+                        "    printf '%s\\0' \"$FAKE_PATH\"\n"
+                        "    exit 0\n"
+                        "  fi\n"
+                        "done\n"
+                        "printf '%s\\n' \"$FAKE_PATH\"\n"
+                    )
+                    for shim in (bin_dir / "du", bin_dir / "find"):
+                        shim.chmod(0o755)
+                    script = """set -euo pipefail
+priv() { command "$@"; }
+d=%s
+e=%s
+c=%s
+""" % (root / "runner", root / "tool", root / "cache")
+                    script += indent + name + "=$(" + body + ")\n"
                     script += "echo SURVIVED\n"
                     env = dict(os.environ)
-                    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+                    env.update({
+                        "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+                        "DU_LOG": str(du_log),
+                        "FAKE_PATH": str(fake_path),
+                    })
                     result = subprocess.run(
                         ["bash", "-c", script],
                         capture_output=True,
@@ -71,6 +91,8 @@ class RunnerDiskCleanGuardTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0,
                                      f"diagnostic measurement aborted cleanup: {result.stderr}")
                     self.assertIn("SURVIVED", result.stdout)
+                    self.assertTrue(du_log.exists() and du_log.read_text(),
+                                    f"the failing du shim was never invoked: {body}")
 
 
 if __name__ == "__main__":
