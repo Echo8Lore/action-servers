@@ -172,7 +172,7 @@ jobs:
             case "$d" in */_diag) ;; *) continue ;; esac
             OLD=$(priv find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print 2>/dev/null | wc -l)
             if [ "$OLD" -gt 0 ]; then
-              SZ=$(priv find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1)
+              SZ=$(priv find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1 || true)
               echo "runner diag >3d: ${OLD} file(s), ${SZ} in $d"
               if [ "$DRY" != "1" ]; then
                 priv find "$d" -maxdepth 1 -type f -name '*.log' -mtime +3 -delete
