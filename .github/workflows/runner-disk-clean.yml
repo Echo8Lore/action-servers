@@ -7,10 +7,9 @@ name: Runner Disk Clean
 #
 # The daily schedule (OPS-300) is a safety net: it bounds how long an over-threshold host
 # stays over (about a day at most) without a human dispatch. It does NOT act below the
-# threshold, so runner-health still pages first. A scheduled run has no inputs, so it
-# cleans every host (legs under the threshold no-op), never dry-runs. On CI-2 only, a
-# post-clean step prunes unused images older than 7 days above 80% usage when no
-# containers are running. This workflow sends
+# threshold, so runner-health still pages first. Normal file cleanup never acts below
+# the threshold. The sole exception is an image-only CI-2 check above 80% usage with
+# zero running containers: it performs no file cleanup and then exits. This workflow sends
 # no page of its own; a failed leg shows only as a failed run, and runner-health's disk
 # alert is the pager. GitHub schedules run in UTC, may start late, and are disabled
 # after 60 days with no repo activity (public repo). The leaks themselves are fixed at
@@ -126,16 +125,6 @@ jobs:
           avail() { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
           before_pct=$(pct); before_avail=$(avail)
           echo "before: ${before_pct}% used (threshold ${THRESHOLD}%)"
-          if [ "$before_pct" -lt "$THRESHOLD" ]; then
-            # CI-2's scheduled clean must also reach the >80% image-prune band
-            # below its normal 85% cleanup threshold. Other hosts retain the no-op.
-            if [ "$HOST_ID" = "ovh-devops-001" ] && [ "$EVENT_NAME" = "schedule" ] && [ "$before_pct" -ge 80 ]; then
-              echo "scheduled CI-2 image-prune band reached"
-            else
-              echo "under threshold; nothing to do"
-              exit 0
-            fi
-          fi
 
           # Privilege prefix for paths outside the SSH user's own home.
           S=""
@@ -143,6 +132,46 @@ jobs:
             if sudo -n true 2>/dev/null; then S="sudo -n"; else S=""; fi
           fi
           priv() { if [ -z "$S" ]; then "$@"; else $S "$@"; fi; }
+
+          # Image-only prune for scheduled CI-2 runs (and manual dry-run previews).
+          # This function never performs the normal file cleanup.
+          prune_old_images() {
+            local after_clean_pct
+            if [ "$HOST_ID" != "ovh-devops-001" ]; then return 0; fi
+            if [ "$EVENT_NAME" != "schedule" ] && [ "$DRY" != "1" ]; then
+              echo "scheduled image prune only; manual dry run allowed for preview"
+              return 0
+            fi
+            after_clean_pct=$(pct)
+            if [ "$after_clean_pct" -le 80 ]; then
+              echo "post-clean disk is ${after_clean_pct}% used; image prune requires above 80%"
+            elif [ -z "$S" ] && [ "$(id -u)" != "0" ]; then
+              echo "image prune requires root/passwordless sudo"
+            elif ! priv docker ps -q >/dev/null 2>&1; then
+              echo "cannot inspect running containers; no images removed"
+            elif [ -n "$(priv docker ps -q)" ]; then
+              echo "running container(s) present; no images removed"
+            elif [ "$DRY" = "1" ]; then
+              # -a includes dangling images; this is candidate inventory, not an
+              # exact deletion preview because in-use images remain listed.
+              priv docker image ls -a --filter "until=168h" --no-trunc 2>/dev/null || true
+              echo "dry run: candidates older than 7 days; would run docker image prune -a --filter until=168h -f"
+            elif ! priv docker image prune -a --filter "until=168h" -f; then
+              echo "image prune failed; continuing with disk report" >&2
+            fi
+          }
+
+          if [ "$before_pct" -lt "$THRESHOLD" ]; then
+            # Below the normal cleanup threshold, CI-2 scheduled runs (and manual
+            # dry-run previews) may perform ONLY the image-prune check, then exit.
+            if [ "$HOST_ID" = "ovh-devops-001" ] && [ "$before_pct" -ge 80 ] && { [ "$EVENT_NAME" = "schedule" ] || [ "$DRY" = "1" ]; }; then
+              echo "below cleanup threshold; image-prune check only"
+              prune_old_images
+              exit 0
+            fi
+            echo "under threshold; nothing to do"
+            exit 0
+          fi
 
           # ── Discover runner dirs: the SSH user's home first, then the fs root ──
           RUNNER_DIRS=$(find "$HOME" -maxdepth 4 \( -type d -name _work -o -type d -name _diag -o -type d -name _tool \) -print 2>/dev/null || true)
@@ -264,29 +293,10 @@ jobs:
             fi
           fi
 
-          # OPS-376: after the normal clean, CI-2 may remove unused images older
-          # than 7 days only while above 80% and with no running containers.
-          # This deliberately does not prune build cache, stopped containers, or
-          # use the broad system prune used by the separate manual operator path.
-          after_clean_pct=$(pct)
-          if [ "$HOST_ID" = "ovh-devops-001" ]; then
-            if [ "$after_clean_pct" -le 80 ]; then
-              echo "post-clean disk is ${after_clean_pct}% used; image prune requires above 80%"
-            elif [ "$EVENT_NAME" != "schedule" ] && [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-              echo "image prune is restricted to scheduled and manual runs"
-            elif [ -z "$S" ] && [ "$(id -u)" != "0" ]; then
-              echo "image prune requires root/passwordless sudo"
-            elif ! priv docker ps -q >/dev/null 2>&1; then
-              echo "cannot inspect running containers; no images removed"
-            elif [ -n "$(priv docker ps -q)" ]; then
-              echo "running container(s) present; no images removed"
-            elif [ "$DRY" = "1" ]; then
-              priv docker image ls --filter "until=168h" 2>/dev/null || true
-              echo "dry run: would run docker image prune -a --filter until=168h -f"
-            else
-              priv docker image prune -a --filter "until=168h" -f
-            fi
-          fi
+          # OPS-376: after the normal clean, use the same image-only guarded
+          # function. Scheduled CI-2 is authoritative; manual runs are preview-only
+          # unless separately authorized through the existing manual option.
+          prune_old_images
 
           after_pct=$(pct); after_avail=$(avail)
           freed=$(( after_avail - before_avail ))
