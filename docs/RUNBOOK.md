@@ -12,11 +12,14 @@ on the two CI boxes (**Fleet dispatch timers** below):
 | `runner-health.yml` (liveness, disk, stale jobs, auto-restart) | every 30 min | hourly | ~every 4-5 h |
 | `queue-watchdog.yml` (jobs stuck in the queue) | every 10 min | every 20 min | ~every 4-5 h |
 
-Because runner-health can run every 30 min, its Telegram alert is deduplicated
+Because runner-health can run every 30 min, its critical Telegram alert is deduplicated
 (`ops/alert_dedupe.py`): an incident pages when it starts, when its set of conditions
-changes (another runner goes offline, another host fails its disk check, a new stale
-run, a scheduler finding), every 6 h while unchanged ("REPEAT"), and once more as
-"RESOLVED - fleet healthy" when everything clears. Auto-restart only notifies a restart that brought the runner back online; a
+changes, every 6 h while unchanged ("REPEAT"), and once more as "RESOLVED - fleet healthy"
+when everything clears. Offline runners, disk/SSH/host-key failures and restart-path
+failures remain immediate. Routine **reboot-pending and scheduler-notice** findings go
+through `ops/routine_digest.py` instead: they accumulate and produce at most
+one Telegram message per UTC day, after 18:00 UTC. A failed digest send retries on the
+next monitor run. Auto-restart only notifies a restart that brought the runner back online; a
 runner that stays offline is the monitor's CRITICAL. If the auto-restart itself keeps failing, the monitor raises a separate
 `restart-path-failing:<runner>` condition (it reads the failed `auto-restart ... / restart-runner (<runner>)` jobs inside this
 repo's recent runner-health runs, `ops/restart_liveness.py`; OPS-48):
