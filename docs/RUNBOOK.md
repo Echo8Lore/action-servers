@@ -136,9 +136,12 @@ add a second host (see Scaling).
 **Runner Disk Clean** (`runner-disk-clean.yml`, OPS-267/OPS-300) clears regenerable
 runner cruft (old runner logs and tool cache, npm/pip caches, CI /tmp scratch older than
 6 h) on any host at or over its threshold. It runs daily at 04:41 UTC (all hosts, no dry
-run, no docker prune) and on demand: `gh workflow run runner-disk-clean.yml` with
-optional `-f only=<host> -f dry_run=true`. Docker prune is manual only:
-`-f prune_docker=true`. GitHub disables the schedule after 60 days with no repo activity.
+run). On CI-2 only, after cleaning, it also removes unused images older than 7 days when
+usage is above 80% and no containers are running. It does not prune build cache,
+containers, or use the broad system prune in the scheduled path. Manual operation:
+`gh workflow run runner-disk-clean.yml` with optional `-f only=<host> -f dry_run=true`.
+The pre-existing `-f prune_docker=true` manual operator option remains separate. GitHub
+disables the schedule after 60 days with no repo activity.
 
 ## Stale jobs
 
