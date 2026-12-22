@@ -58,6 +58,10 @@ on:
         description: 'Also prune unused docker images + build cache (operator-gated, OPS-267)'
         type: boolean
         default: false
+      prune_docker_older_than_days:
+        description: 'Prune only unused Docker images older than this many days; do not set with prune_docker'
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -99,6 +103,7 @@ jobs:
           ONLY: ${{ inputs.only }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
           PRUNE: ${{ inputs.prune_docker && '1' || '0' }}
+          PRUNE_OLDER_DAYS: ${{ inputs.prune_docker_older_than_days || 0 }}
           SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', matrix.host.ssh_secret_prefix)] }}
           SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', matrix.host.ssh_secret_prefix)] }}
           SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', matrix.host.ssh_secret_prefix)] }}
@@ -116,10 +121,13 @@ jobs:
           chmod 600 "$RUNNER_TEMP/key"
           pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
           rc=0
-          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$THRESHOLD" "$DRY_RUN" "$PRUNE" <<'CLEAN' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$THRESHOLD" "$DRY_RUN" "$PRUNE" "$PRUNE_OLDER_DAYS" <<'CLEAN' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
           set -euo pipefail
-          THRESHOLD="$1"; DRY="$2"; PRUNE="${3:-0}"
+          THRESHOLD="$1"; DRY="$2"; PRUNE="${3:-0}"; PRUNE_OLDER_DAYS="${4:-0}"
           [ -n "$THRESHOLD" ] || { echo "bad threshold arg"; exit 2; }
+          if [ "$PRUNE_OLDER_DAYS" != "0" ] && { ! [[ "$PRUNE_OLDER_DAYS" =~ ^[0-9]+$ ]] || [ "$PRUNE_OLDER_DAYS" -lt 1 ]; }; then
+            echo "prune age must be zero or a positive whole number of days"; exit 2
+          fi
           pct()   { df --output=pcent  / | awk 'NR==2 {gsub(/%/,""); print $1}'; }
           avail() { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
           before_pct=$(pct); before_avail=$(avail)
@@ -243,10 +251,28 @@ jobs:
             echo "no root/passwordless sudo: system caches skipped"
           fi
 
-          # Operator-gated docker prune (OPS-267 ruling, 2026-11-27: "do what you can
-          # to clean up"): only runs when prune_docker=true is dispatched. Everything
-          # in the store was verified unused (zero containers); all images rebuild.
-          if [ "$PRUNE" = "1" ] && { [ -n "$S" ] || [ "$(id -u)" = "0" ]; } && command -v docker >/dev/null 2>&1; then
+          # Operator-gated Docker image pruning. A positive age uses Docker's native
+          # image-only `until=<days*24>h` filter. Never prune containers or build cache.
+          if [ "$PRUNE_OLDER_DAYS" != "0" ]; then
+            if [ "$PRUNE" = "1" ]; then
+              echo "conflicting docker prune inputs: use only prune_docker_older_than_days"; exit 2
+            fi
+            if [ -z "$S" ] && [ "$(id -u)" != "0" ]; then
+              echo "age-limited image prune requires root/passwordless sudo"; exit 2
+            fi
+            if ! command -v docker >/dev/null 2>&1; then
+              echo "age-limited image prune requires docker"; exit 2
+            fi
+            CUTOFF=$(date -u -d "$(( PRUNE_OLDER_DAYS * 86400 )) seconds ago" +%Y-%m-%dT%H:%M:%SZ)
+            echo "docker image prune (operator-gated): unused images created before $CUTOFF only"
+            priv docker images --format '{{.ID}}|{{.Repository}}:{{.Tag}}|{{.CreatedAt}}|{{.Size}}'
+            if [ "$DRY" = "1" ]; then
+              echo "dry run: would run docker image prune -af --filter until=$(( PRUNE_OLDER_DAYS * 24 ))h"
+            else
+              priv docker image prune -af --filter "until=$(( PRUNE_OLDER_DAYS * 24 ))h" 2>&1 | tail -20 || true
+            fi
+            priv docker system df 2>/dev/null || true
+          elif [ "$PRUNE" = "1" ] && { [ -n "$S" ] || [ "$(id -u)" = "0" ]; } && command -v docker >/dev/null 2>&1; then
             echo "docker prune (operator-gated): system prune -af + builder prune -af"
             if [ "$DRY" != "1" ]; then
               priv docker system prune -af 2>&1 | tail -3 || true
