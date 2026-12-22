@@ -8,9 +8,8 @@ name: Runner Disk Clean
 # The daily schedule (OPS-300) is a safety net: it bounds how long an over-threshold host
 # stays over (about a day at most) without a human dispatch. It does NOT act below the
 # threshold, so runner-health still pages first. A scheduled run has no inputs, so it
-# cleaned every host (legs under the threshold no-op), never dry-runs. On CI-2 only, a
-# post-clean step removes unused Docker images older than 7 days when usage is above
-# 80%; it never prunes containers, build cache, or uses system prune. This workflow sends
+# cleans every host (legs under the threshold no-op), never dry-runs, and NEVER prunes
+# docker: prune_docker stays manual-only (operator-gated, OPS-267). This workflow sends
 # no page of its own; a failed leg shows only as a failed run, and runner-health's disk
 # alert is the pager. GitHub schedules run in UTC, may start late, and are disabled
 # after 60 days with no repo activity (public repo). The leaks themselves are fixed at
@@ -45,7 +44,7 @@ name: Runner Disk Clean
 
 on:
   schedule:
-    - cron: '41 4 * * *'   # daily, 04:41 UTC (OPS-300); CI-2 also prunes old unused images
+    - cron: '41 4 * * *'   # daily, 04:41 UTC (OPS-300); no inputs: all hosts, no dry run, no docker prune
   workflow_dispatch:
     inputs:
       only:
@@ -55,10 +54,14 @@ on:
         description: 'Report what would be freed, delete nothing'
         type: boolean
         default: false
+      prune_docker:
+        description: 'Also prune unused docker images + build cache (operator-gated, OPS-267)'
+        type: boolean
+        default: false
       prune_docker_older_than_days:
-        description: 'CI-2 only: prune unused images older than this many days (default 7)'
+        description: 'Prune only unused Docker images older than this many days; do not set with prune_docker'
         type: number
-        default: 7
+        default: 0
 
 permissions:
   contents: read
@@ -99,20 +102,16 @@ jobs:
           THRESHOLD: ${{ matrix.host.disk_threshold || 85 }}
           ONLY: ${{ inputs.only }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
-          PRUNE_OLDER_DAYS: ${{ inputs.prune_docker_older_than_days || 7 }}
-          EVENT_NAME: ${{ github.event_name }}
+          PRUNE: ${{ inputs.prune_docker && '1' || '0' }}
+          PRUNE_OLDER_DAYS: ${{ inputs.prune_docker_older_than_days || 0 }}
           SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', matrix.host.ssh_secret_prefix)] }}
           SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', matrix.host.ssh_secret_prefix)] }}
           SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', matrix.host.ssh_secret_prefix)] }}
         run: |
           set -euo pipefail
-          PRUNE_HOST="ovh-devops-001"
           if [ -n "$ONLY" ] && [ "$ONLY" != "$HOST_ID" ]; then
             echo "skipped: only=$ONLY"
             exit 0
-          fi
-          if [ "$HOST_ID" != "$PRUNE_HOST" ]; then
-            echo "image pruning is restricted to $PRUNE_HOST; skipping Docker on $HOST_ID"
           fi
           if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
             echo "::error::${HOST_ID}: SSH secrets not configured"; exit 1
@@ -122,13 +121,13 @@ jobs:
           chmod 600 "$RUNNER_TEMP/key"
           pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
           rc=0
-          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$THRESHOLD" "$DRY_RUN" "$PRUNE_OLDER_DAYS" "$EVENT_NAME" <<'CLEAN' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
+          ssh "${PINNED_SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" bash -s -- "$THRESHOLD" "$DRY_RUN" "$PRUNE" "$PRUNE_OLDER_DAYS" <<'CLEAN' 2> "$RUNNER_TEMP/ssh.err" || rc=$?
           set -euo pipefail
-          THRESHOLD="$1"; DRY="$2"; PRUNE_OLDER_DAYS="${3:-7}"; EVENT_NAME="${4:-workflow_dispatch}"
-          if ! [[ "$PRUNE_OLDER_DAYS" =~ ^[1-9][0-9]*$ ]]; then
-            echo "prune age must be a positive whole number of days"; exit 2
-          fi
+          THRESHOLD="$1"; DRY="$2"; PRUNE="${3:-0}"; PRUNE_OLDER_DAYS="${4:-0}"
           [ -n "$THRESHOLD" ] || { echo "bad threshold arg"; exit 2; }
+          if [ "$PRUNE_OLDER_DAYS" != "0" ] && { ! [[ "$PRUNE_OLDER_DAYS" =~ ^[0-9]+$ ]] || [ "$PRUNE_OLDER_DAYS" -lt 1 ]; }; then
+            echo "prune age must be zero or a positive whole number of days"; exit 2
+          fi
           pct()   { df --output=pcent  / | awk 'NR==2 {gsub(/%/,""); print $1}'; }
           avail() { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
           before_pct=$(pct); before_avail=$(avail)
@@ -252,46 +251,34 @@ jobs:
             echo "no root/passwordless sudo: system caches skipped"
           fi
 
-          after_clean_pct=$(pct); after_clean_avail=$(avail)
-          if [ "$HOST_ID" = "ovh-devops-001" ]; then
-            if [ "$after_clean_pct" -le 80 ]; then
-              echo "post-clean disk is ${after_clean_pct}% used; image prune requires above 80%"
-            elif [ "$EVENT_NAME" != "schedule" ] && [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-              echo "image prune is restricted to scheduled and manual runs"
-            elif [ -z "$S" ] && [ "$(id -u)" != "0" ]; then
-              echo "image prune requires root/passwordless sudo"
-            elif ! priv docker ps -q >/dev/null 2>&1; then
-              echo "cannot inspect running containers; no images removed"
-            elif [ -n "$(priv docker ps -q)" ]; then
-              echo "running container(s) present; no images removed"
+          # Operator-gated Docker image pruning. A positive age uses Docker's native
+          # image-only `until=<days*24>h` filter. Never prune containers or build cache.
+          if [ "$PRUNE_OLDER_DAYS" != "0" ]; then
+            if [ "$PRUNE" = "1" ]; then
+              echo "conflicting docker prune inputs: use only prune_docker_older_than_days"; exit 2
+            fi
+            if [ -z "$S" ] && [ "$(id -u)" != "0" ]; then
+              echo "age-limited image prune requires root/passwordless sudo"; exit 2
+            fi
+            if ! command -v docker >/dev/null 2>&1; then
+              echo "age-limited image prune requires docker"; exit 2
+            fi
+            CUTOFF=$(date -u -d "$(( PRUNE_OLDER_DAYS * 86400 )) seconds ago" +%Y-%m-%dT%H:%M:%SZ)
+            echo "docker image prune (operator-gated): unused images created before $CUTOFF only"
+            priv docker images --format '{{.ID}}|{{.Repository}}:{{.Tag}}|{{.CreatedAt}}|{{.Size}}'
+            if [ "$DRY" = "1" ]; then
+              echo "dry run: would run docker image prune -af --filter until=$(( PRUNE_OLDER_DAYS * 24 ))h"
             else
-              CUTOFF_EPOCH=$(date -u -d "$(( PRUNE_OLDER_DAYS * 86400 )) seconds ago" +%s)
-              mapfile -t IMAGE_IDS < <(priv docker image ls --format '{{.ID}}' | sort -u)
-              for IMAGE in "${IMAGE_IDS[@]}"; do
-                [ -n "$IMAGE" ] || continue
-                CREATED=$(priv docker image inspect "$IMAGE" --format '{{.Created}}' 2>/dev/null) || continue
-                FULL_ID=$(priv docker image inspect "$IMAGE" --format '{{.Id}}' 2>/dev/null) || continue
-                CREATED_EPOCH=$(date -u -d "$CREATED" +%s) || continue
-                if [ "$CREATED_EPOCH" -ge "$CUTOFF_EPOCH" ]; then
-                  echo "keep: $IMAGE created $CREATED (not older than $PRUNE_OLDER_DAYS days)"
-                  continue
-                fi
-                REFERENCED=0
-                while read -r CONTAINER; do
-                  [ -n "$CONTAINER" ] || continue
-                  CONTAINER_IMAGE=$(priv docker inspect --format '{{.Image}}' "$CONTAINER" 2>/dev/null) || continue
-                  if [ "$CONTAINER_IMAGE" = "$FULL_ID" ]; then REFERENCED=1; break; fi
-                done < <(priv docker ps -aq)
-                if [ "$REFERENCED" -ne 0 ]; then
-                  echo "keep: $IMAGE is referenced by a container"
-                  continue
-                fi
-                if [ "$DRY" = "1" ]; then
-                  echo "would remove: $IMAGE ($FULL_ID), created $CREATED"
-                else
-                  priv docker image rm "$FULL_ID"
-                fi
-              done
+              priv docker image prune -af --filter "until=$(( PRUNE_OLDER_DAYS * 24 ))h" 2>&1 | tail -20 || true
+            fi
+            priv docker system df 2>/dev/null || true
+          elif [ "$PRUNE" = "1" ] && { [ -n "$S" ] || [ "$(id -u)" = "0" ]; } && command -v docker >/dev/null 2>&1; then
+            echo "docker prune (operator-gated): system prune -af + builder prune -af"
+            if [ "$DRY" != "1" ]; then
+              priv docker system prune -af 2>&1 | tail -3 || true
+              priv docker builder prune -af 2>&1 | tail -3 || true
+            else
+              priv docker system df 2>/dev/null || true
             fi
           fi
 
