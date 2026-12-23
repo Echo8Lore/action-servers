@@ -63,7 +63,7 @@ fleet host" (key `disk`) and a log warning: open the run's check-disk legs to se
 | `Deploy host key NOT verified` warning | The caller passes no `VPS_HOST_KEY`: pin it (**Deploy host key**) |
 | Unsure which host serves a domain, or what runs where | Run **Fleet Inventory** (daily; dispatchable) and read its step summary. Poll, don't trust notes |
 | Alert: "scheduler degraded: dispatch timers not firing" | Neither CI box has dispatched that workflow for ~2.5 h: the monitors are back on the throttled cron (~6/day). Usually an expired/revoked PAT (both boxes fail at once) or both boxes down. See **Fleet dispatch timers → Troubleshooting** |
-| Alert: "NOTICE - dispatch slot a/b (<host>) not firing" | One box's timers are silent; cadence is at half rate. That box is down (the same run likely reports its runners offline / SSH failing), or its timers or `.env` are broken. See **Troubleshooting** |
+| Routine digest: "NOTICE - dispatch slot a/b (<host>) not firing" | One box's timers are silent; cadence is at half rate. That box is down (the same run likely reports its runners offline / SSH failing), or its timers or `.env` are broken. See **Troubleshooting** |
 | Need to disable SSH password auth on a fleet CI box (OPS-40) | Dispatch **SSH Hardening (OPS-40)** with the host, one box at a time. It gates every step (passwordless sudo + `Include` line before writing, `sshd -t` before the reload, `sshd -T` + fresh key login + no-auth probe after), pages once on failure, and leaves the host in a known state. hosting-vps is by-hand only |
 
 ## Runners
@@ -333,9 +333,10 @@ slot time counts for that slot, since timer and manual runs come from the same t
 owner and can't be told apart. That can only hide a missing dispatch (a false
 negative), never raise a false alarm, and only for the one slot time it lands on.
 
-These findings go through runner-health's alert dedupe like every other condition: a
-finding pages when it appears, when the set of silent slots changes, and every 6 h
-while it lasts, not every run. The dispatch counts are not part of the fingerprint.
+Critical WARNING findings go through runner-health's alert dedupe: a finding pages when
+it appears, when the set of silent slots changes, and every 6 h while it lasts. NOTICE
+findings instead enter the routine daily digest using stable per-workflow/per-slot keys;
+dispatch counts are not part of either fingerprint.
 
 - **WARNING - scheduler degraded: dispatch timers not firing for <workflow>**: every
   slot is silent. That monitor is back on the throttled cron (~6/day). Because both

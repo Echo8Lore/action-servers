@@ -26,8 +26,8 @@ counts and timestamps in the message don't re-page:
   stale-run:<repo>:<run id>                       one per stale run, stable identity;
                                                   title, start time and URL are display only
   stale:<summary line>                            legacy prose key when no run id is available
-  scheduler:<level>:<workflow>:<quiet slots>      from dispatch_liveness.py --keys (the
-                                                  h/e counts are not part of it)
+  scheduler:WARNING:<workflow>:<quiet slots>      from dispatch_liveness.py --keys;
+                                                  scheduler NOTICE uses the routine channel
   restart-path-failing:<runner>                  the auto-restart path is broken:
                                                   failed auto-restart legs in recent
                                                   runner-health runs (restart_liveness.py)
@@ -73,11 +73,13 @@ result, so it lists the run's failed check-disk legs from the jobs API into LEGS
 JSON object per line, {"name": "check-disk (<host>)", "step": "<first failed step>"}
 (a bare leg name per line is accepted too, cause unknown). The failing step's NAME is
 the cause: each check-disk leg probes first and then fails in exactly one of the steps
-named in DISK_STEPS, which must match runner-health.yml. If --disk is true but LEGS is
+named in DISK_STEPS (`disk | reboot | ssh | hostkey | unknown`), which must match
+runner-health.yml. If --disk is true but LEGS is
 missing (the API call failed), unreadable or lists no failed leg, the single "disk" key
 and the old generic line are used: degraded, never silent.
 
-  alert_dedupe.py disk-message --disk true --legs LEGS   -> the message's disk lines
+  alert_dedupe.py disk-message --disk true --legs LEGS [--exclude-reboot true|--reboot-only true]
+                                       -> critical disk lines or routine reboot lines
 
 SEND.txt is written empty when nothing should be sent. STATE is only read; the new
 state goes to NEW.json, and the workflow adopts it only after Telegram accepted the
@@ -129,7 +131,7 @@ def truthy(s):
 
 def parse_disk_legs(text):
     """LEGS file text -> sorted [(host, cause)], or None when unusable (no file, or
-    nothing that names a check-disk leg). cause is disk | ssh | hostkey | unknown."""
+    nothing that names a check-disk leg). cause is disk | reboot | ssh | hostkey | unknown."""
     if text is None:
         return None
     legs = set()

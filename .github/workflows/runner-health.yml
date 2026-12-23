@@ -33,11 +33,9 @@ name: Runner Health Monitor
 # runs on a GitHub-hosted runner, so it never depends on a host it monitors.
 #
 # check-scheduler watches the timers: it counts this workflow's and queue-watchdog's
-# recent workflow_dispatch runs per slot (ops/dispatch_liveness.py) and adds "scheduler
-# degraded: dispatch timers not firing" (both slots silent) or a half-rate NOTICE (one
-# slot silent) to the alert, deduplicated like every alert (see the alert job). It
-# runs only when the repo variable FLEET_DISPATCH_ENABLED is 'true', set after the
-# timers are installed (docs/RUNBOOK.md), so it cannot false-alarm before then.
+# recent workflow_dispatch runs per slot (ops/dispatch_liveness.py). Both slots silent
+# is a critical WARNING; one slot silent is a routine NOTICE held for the daily digest.
+# It runs only when FLEET_DISPATCH_ENABLED is 'true', set after the timers are installed.
 
 on:
   schedule:
@@ -317,6 +315,7 @@ jobs:
     outputs:
       message: ${{ steps.check.outputs.message }}
       routine_message: ${{ steps.check.outputs.routine_message }}
+      routine_keys: ${{ steps.check.outputs.routine_keys }}
       keys: ${{ steps.check.outputs.keys }}
     steps:
       - uses: actions/checkout@v5
@@ -332,6 +331,7 @@ jobs:
             --schedule ops/systemd/fleet-dispatch.schedule \
             --repo "$GITHUB_REPOSITORY" --message "$RUNNER_TEMP/scheduler.txt" \
             --routine-message "$RUNNER_TEMP/scheduler-routine.txt" \
+            --routine-keys "$RUNNER_TEMP/scheduler-routine-keys.txt" \
             --keys "$RUNNER_TEMP/scheduler-keys.txt"
           {
             echo 'message<<SCHEDULER_EOF'
@@ -339,6 +339,9 @@ jobs:
             echo 'SCHEDULER_EOF'
             echo 'routine_message<<SCHEDULER_EOF'
             cat "$RUNNER_TEMP/scheduler-routine.txt"
+            echo 'SCHEDULER_EOF'
+            echo 'routine_keys<<SCHEDULER_EOF'
+            cat "$RUNNER_TEMP/scheduler-routine-keys.txt"
             echo 'SCHEDULER_EOF'
             echo 'keys<<SCHEDULER_EOF'
             cat "$RUNNER_TEMP/scheduler-keys.txt"
@@ -408,6 +411,7 @@ jobs:
           # Scheduler NOTICE is routine; WARNING and stale-run HIGH alerts stay immediate.
           SCHEDULER_MESSAGE: ${{ needs.check-scheduler.outputs.message }}
           SCHEDULER_ROUTINE_MESSAGE: ${{ needs.check-scheduler.outputs.routine_message }}
+          SCHEDULER_ROUTINE_KEYS: ${{ needs.check-scheduler.outputs.routine_keys }}
           SCHEDULER_KEYS: ${{ needs.check-scheduler.outputs.keys }}
           # "No condition" only means "healthy" when the checks really ran: a failed
           # check job -- or a restart-path check that could not complete (the
@@ -490,17 +494,16 @@ jobs:
             MESSAGE="${MESSAGE}${RESTART_MESSAGE}\n\n"
           fi
           ROUTINE_MESSAGE='{}'
+          printf '%s\n' '{}' > "$RUNNER_TEMP/routine-empty.json"
+          printf '%s\n' '{}' > "$RUNNER_TEMP/routine-disk.json"
+          printf '%s\n' '{}' > "$RUNNER_TEMP/routine-scheduler.json"
           if [ "$DISK_WARNING" = "true" ]; then
             CRITICAL_DISK_TEXT=$(python3 ops/alert_dedupe.py disk-message --disk true --legs "$DISK_LEGS" --exclude-reboot true) \
               || CRITICAL_DISK_TEXT="WARNING - Disk check failed"
-            ROUTINE_DISK_TEXT=$(python3 ops/alert_dedupe.py disk-message --disk true --legs "$DISK_LEGS" --reboot-only true) \
-              || ROUTINE_DISK_TEXT=""
             if [ -n "$CRITICAL_DISK_TEXT" ]; then
               MESSAGE="${MESSAGE}${CRITICAL_DISK_TEXT}\n\n"
             fi
-            if [ -n "$ROUTINE_DISK_TEXT" ]; then
-              ROUTINE_MESSAGE=$(python3 -c 'import json,sys; print(json.dumps({"reboot":sys.stdin.read()}))' <<< "$ROUTINE_DISK_TEXT")
-            fi
+            python3 ops/routine_messages.py disk --legs "$DISK_LEGS" --out "$RUNNER_TEMP/routine-disk.json"
           fi
           if [ -n "$STALE_COUNT" ] && [ "$STALE_COUNT" != "0" ]; then
             MESSAGE="${MESSAGE}HIGH - ${STALE_COUNT} stale run(s) (>60min):\n${STALE_SUMMARY}\nAction: check the run's runner or cancel it - in progress >60min is likely wedged.\n\n"
@@ -508,10 +511,10 @@ jobs:
           if [ -n "$SCHEDULER_MESSAGE" ]; then
             MESSAGE="${MESSAGE}${SCHEDULER_MESSAGE}\n\n"
           fi
-          if [ -n "$SCHEDULER_ROUTINE_MESSAGE" ]; then
-            ROUTINE_MESSAGE=$(python3 -c 'import json,sys; base=json.loads(sys.argv[1]); base["scheduler-notice"]=sys.argv[2]; print(json.dumps(base))' "$ROUTINE_MESSAGE" "$SCHEDULER_ROUTINE_MESSAGE")
-          fi
-          printf '%s\n' "$ROUTINE_MESSAGE" > "$RUNNER_TEMP/routine-message.json"
+          printf '%s\n' "$SCHEDULER_ROUTINE_KEYS" > "$RUNNER_TEMP/scheduler-routine-keys.txt"
+          printf '%s\n' "$SCHEDULER_ROUTINE_MESSAGE" > "$RUNNER_TEMP/scheduler-routine.txt"
+          python3 ops/routine_messages.py scheduler --keys "$RUNNER_TEMP/scheduler-routine-keys.txt" --message "$RUNNER_TEMP/scheduler-routine.txt" --out "$RUNNER_TEMP/routine-scheduler.json"
+          python3 ops/routine_messages.py merge --inputs "$RUNNER_TEMP/routine-empty.json" "$RUNNER_TEMP/routine-disk.json" "$RUNNER_TEMP/routine-scheduler.json" --out "$RUNNER_TEMP/routine-message.json"
 
           if [ "$TEST_ALERT" = "true" ]; then
             rc=0
@@ -564,27 +567,36 @@ jobs:
             cp "$RUNNER_TEMP/new-state.json" .runner-health/state.json
           fi
 
-          # Routine items are a separate channel. Their state advances only when
-          # Telegram accepts the daily digest; a failed send is retried next run.
+          # Pending findings are saved after every evaluation, including incomplete
+          # checks. Only a successful Telegram send finalizes the day and moves the
+          # prepared findings into the reported set.
           rrc=0
-          python3 ops/routine_digest.py \
+          python3 ops/routine_digest.py decide \
             --state .runner-health/routine-state.json \
-            --new-state "$RUNNER_TEMP/routine-new-state.json" \
+            --new-state "$RUNNER_TEMP/routine-evaluation.json" \
             --message "$RUNNER_TEMP/routine-message.json" \
             --out "$RUNNER_TEMP/routine-send.txt" --run-url "$RUN_URL" \
             --incomplete "$INCOMPLETE" || rrc=$?
           if [ "$rrc" -ne 0 ]; then
             echo "::warning::routine digest helper failed (exit $rrc); keeping routine state"
-          elif [ -s "$RUNNER_TEMP/routine-send.txt" ]; then
+          else
+            cp "$RUNNER_TEMP/routine-evaluation.json" .runner-health/routine-state.json
+          fi
+          if [ "$rrc" -eq 0 ] && [ -s "$RUNNER_TEMP/routine-send.txt" ]; then
             rrc=0
             bash ops/notify-telegram.sh < "$RUNNER_TEMP/routine-send.txt" || rrc=$?
             if [ "$rrc" -eq 0 ]; then
-              cp "$RUNNER_TEMP/routine-new-state.json" .runner-health/routine-state.json
+              python3 ops/routine_digest.py finalize \
+                --state .runner-health/routine-state.json \
+                --new-state "$RUNNER_TEMP/routine-finalized.json" || rrc=$?
+              if [ "$rrc" -eq 0 ]; then
+                cp "$RUNNER_TEMP/routine-finalized.json" .runner-health/routine-state.json
+              else
+                echo "::warning::routine digest finalization failed (exit $rrc); pending state kept"
+              fi
             else
-              echo "::warning::Routine digest not delivered (exit $rrc); retrying next run"
+              echo "::warning::Routine digest not delivered (exit $rrc); pending findings kept for retry"
             fi
-          else
-            cp "$RUNNER_TEMP/routine-new-state.json" .runner-health/routine-state.json
           fi
           exit "${TEST_FAILED:-0}"
 
