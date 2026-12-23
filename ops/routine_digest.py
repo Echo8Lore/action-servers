@@ -56,6 +56,9 @@ def decide(state, messages, now, run_url="", digest_hour=DIGEST_HOUR_UTC, incomp
         state["routine_messages"] = current
     else:
         state["routine_messages"] = {}
+    # Clearing findings must not re-arm the same UTC day: once a digest has been
+    # sent, a cleared/reappearing condition still cannot produce a second send.
+    if state["routine_digest_day"] not in ("", today):
         state["routine_digest_day"] = ""
     due = (
         bool(current)

@@ -51,6 +51,19 @@ class Decide(unittest.TestCase):
         text, _ = rd.decide(state, messages, T0 + dt.timedelta(days=1, hours=18))
         self.assertIn(MSG.strip(), text)
 
+    def test_cleared_and_reappearing_findings_do_not_send_twice_same_day(self):
+        messages = {"reboot:ovh-staging": MSG}
+        sent, state = rd.decide({}, messages, T0 + dt.timedelta(hours=18, minutes=5))
+        self.assertTrue(sent)
+        self.assertEqual(state["routine_digest_day"], "2026-09-27")
+        text, state = rd.decide(state, {}, T0 + dt.timedelta(hours=19))
+        self.assertEqual(text, "")
+        self.assertEqual(state["routine_messages"], {})
+        self.assertEqual(state["routine_digest_day"], "2026-09-27")
+        text, state = rd.decide(state, messages, T0 + dt.timedelta(hours=20))
+        self.assertEqual(text, "")
+        self.assertEqual(state["routine_digest_day"], "2026-09-27")
+
     def test_cleared_findings_send_nothing(self):
         _, state = rd.decide({}, {"reboot:ovh-staging": MSG}, T0)
         text, state = rd.decide(state, {}, T0 + dt.timedelta(hours=18))
