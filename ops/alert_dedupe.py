@@ -106,7 +106,7 @@ DISK_LINES = [   # (cause, message prefix); one line per cause, hosts listed
     ("disk", "HIGH - Disk over threshold on: "),
     ("hostkey", "HIGH - HOST KEY MISMATCH (or no pinned key), disk not checked, on: "),
     ("ssh", "HIGH - SSH unreachable (or secrets missing), disk not checked, on: "),
-    ("reboot", "MEDIUM - Reboot required (pending update; reboots are operator-manual, OPS-52) on: "),
+    ("reboot", "INFO - Reboot required (pending update; reboots are operator-manual, OPS-52) on: "),
     ("unknown", "HIGH - check-disk failed (cause not reported) on: "),
 ]
 DISK_FALLBACK = ("HIGH - Disk over threshold (or SSH unreachable, or host key mismatch) "
@@ -154,17 +154,28 @@ def parse_disk_legs(text):
     return sorted(legs) or None
 
 
-def disk_message(disk, legs):
-    """-> the alert's disk lines ("" when check-disk did not fail)."""
+def disk_message(disk, legs, exclude_reboot=False, reboot_only=False):
+    """Return either critical disk lines or only routine reboot-pending lines."""
     if not truthy(disk):
         return ""
     if not legs:
-        return DISK_FALLBACK
+        # Unknown causes must remain critical; only an explicit reboot-only
+        # request can suppress the fallback message.
+        return "" if reboot_only else DISK_FALLBACK
     lines = []
     for cause, prefix in DISK_LINES:
+        if exclude_reboot and cause == "reboot":
+            continue
+        if reboot_only and cause != "reboot":
+            continue
         hosts = [h for h, c in legs if c == cause]
         if hosts:
             lines.append(prefix + ", ".join(hosts))
+    if not lines:
+        return ""
+    if reboot_only:
+        return ("\n".join(lines)
+                + "\nAction: arrange an attended maintenance window (OPS-52).")
     return ("\n".join(lines)
             + "\nSee the check-disk legs of this run."
             + "\nAction: SSH the host (fleet/inventory.yml) - clear space, or fix the"
@@ -187,7 +198,10 @@ def condition_keys(any_offline="", offline_runners="", disk="", stale_count="",
             keys.add("offline:?")
     if truthy(disk):
         # Per host when the failed legs could be listed; otherwise one "disk" key.
-        keys |= {f"{DISK_KEY_PREFIX[c]}:{h}" for h, c in (disk_legs or [])} or {"disk"}
+        # Reboot-pending is routine and is handled by routine_digest.py, not here.
+        keys |= {f"{DISK_KEY_PREFIX[c]}:{h}" for h, c in (disk_legs or []) if c != "reboot"}
+        if not disk_legs:
+            keys.add("disk")
     if str(stale_count).strip() not in ("", "0"):
         # The summary joins lines with a literal "\n" (jq join("\\n")); accept both.
         lines = [ln.strip() for part in (stale_summary or "").split("\\n")
@@ -195,7 +209,7 @@ def condition_keys(any_offline="", offline_runners="", disk="", stale_count="",
         lines = [ln for ln in lines if ln]
         keys |= {f"stale:{ln}" for ln in lines} or {f"stale:count={stale_count}"}
     for ln in (scheduler_keys or "").splitlines():
-        if ln.strip().startswith("scheduler:"):
+        if ln.strip().startswith("scheduler:WARNING:"):
             keys.add(ln.strip())
     # restart_liveness.py --keys writes one `restart-path-failing:<runner>` per
     # runner whose auto-restart failed (OPS-48); like scheduler keys, they arrive
@@ -328,10 +342,13 @@ def main(argv=None):
     m = sub.add_parser("disk-message")
     m.add_argument("--disk", default="")
     m.add_argument("--legs", default="")
+    m.add_argument("--exclude-reboot", default="")
+    m.add_argument("--reboot-only", default="")
     a = ap.parse_args(argv)
 
     if a.cmd == "disk-message":
-        text = disk_message(a.disk, parse_disk_legs(read_optional(a.legs)))
+        text = disk_message(a.disk, parse_disk_legs(read_optional(a.legs)),
+                            truthy(a.exclude_reboot), truthy(a.reboot_only))
         if text:
             print(text)
         return 0

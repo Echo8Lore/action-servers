@@ -216,6 +216,7 @@ def main(argv=None):
     p.add_argument("--schedule", required=True)
     p.add_argument("--repo", required=True)
     p.add_argument("--message", required=True)
+    p.add_argument("--routine-message")
     p.add_argument("--keys")
     p.add_argument("--window-min", type=int, default=DEFAULT_WINDOW_MIN)
     a = ap.parse_args(argv)
@@ -223,6 +224,8 @@ def main(argv=None):
     warn = lambda m: print(f"::warning::{m}")
     log = print
     pathlib.Path(a.message).write_text("")
+    if a.routine_message:
+        pathlib.Path(a.routine_message).write_text("")
     if a.keys:
         pathlib.Path(a.keys).write_text("")
     token = os.environ.get("GH_TOKEN", "")
@@ -232,7 +235,11 @@ def main(argv=None):
     findings = check(pathlib.Path(a.schedule).read_text(), github_api(token), a.repo,
                      now_utc(), a.window_min, warn, log)
     if findings:
-        pathlib.Path(a.message).write_text("\n\n".join(t for _, t, _ in findings) + "\n")
+        critical = [t for level, t, _ in findings if level == "WARNING"]
+        routine = [t for level, t, _ in findings if level == "NOTICE"]
+        pathlib.Path(a.message).write_text("\n\n".join(critical) + ("\n" if critical else ""))
+        if a.routine_message:
+            pathlib.Path(a.routine_message).write_text("\n\n".join(routine) + ("\n" if routine else ""))
         if a.keys:
             pathlib.Path(a.keys).write_text("".join(f"{k}\n" for _, _, k in findings))
     else:

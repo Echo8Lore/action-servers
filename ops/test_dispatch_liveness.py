@@ -254,6 +254,34 @@ class Check(unittest.TestCase):
             self.assertEqual(msg.read_text(), "")
             self.assertIn("::warning::", buf.getvalue())
 
+    def test_main_separates_routine_notice_from_critical_warning(self):
+        WF_MINUTES.clear()
+        WF_MINUTES.update(TIMERS["runner-health.yml"])
+        with tempfile.TemporaryDirectory() as d:
+            message = pathlib.Path(d) / "critical"
+            routine = pathlib.Path(d) / "routine"
+            keys = pathlib.Path(d) / "keys"
+            schedule = pathlib.Path(d) / "schedule"
+            schedule.write_text(SCHEDULE)
+            api = FakeApi({
+                "runner-health.yml": runs_json(fired("a")),
+                "queue-watchdog.yml": runs_json([]),
+            })
+            with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}), \
+                    mock.patch.object(dl, "github_api", return_value=api), \
+                    mock.patch.object(dl, "now_utc", return_value=NOW), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = dl.main([
+                    "check", "--schedule", str(schedule), "--repo", "o/r",
+                    "--message", str(message), "--routine-message", str(routine),
+                    "--keys", str(keys),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("WARNING", message.read_text())
+            self.assertNotIn("NOTICE", message.read_text())
+            self.assertIn("NOTICE", routine.read_text())
+            self.assertNotIn("WARNING", routine.read_text())
+
     def test_main_writes_the_message(self):
         with tempfile.TemporaryDirectory() as d:
             msg = pathlib.Path(d) / "m"

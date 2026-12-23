@@ -57,8 +57,9 @@ class Keys(unittest.TestCase):
         self.assertEqual(ad.condition_keys(stale_count="0", stale_summary="x"), [])
 
     def test_scheduler_keys_only(self):
-        self.assertEqual(ad.condition_keys(scheduler_keys="scheduler:NOTICE:runner-health.yml:b\n\njunk\n"),
-                         ["scheduler:NOTICE:runner-health.yml:b"])
+        self.assertEqual(ad.condition_keys(scheduler_keys="scheduler:WARNING:runner-health.yml:b\n\njunk\n"),
+                         ["scheduler:WARNING:runner-health.yml:b"])
+        self.assertEqual(ad.condition_keys(scheduler_keys="scheduler:NOTICE:runner-health.yml:b"), [])
 
     def test_restart_keys_only(self):
         # restart_liveness.py --keys: one restart-path-failing:<runner> per
@@ -107,6 +108,10 @@ class DiskLegs(unittest.TestCase):
         self.assertEqual(ad.condition_keys(disk="true", disk_legs=[("a", "unknown")]),
                          ["disk:a"])
 
+    def test_reboot_pending_is_not_a_critical_disk_key(self):
+        keys = ad.condition_keys(disk="true", disk_legs=[("ovh-staging", "reboot")])
+        self.assertEqual(keys, [])
+
     def test_legs_ignored_unless_check_disk_failed(self):
         self.assertEqual(ad.condition_keys(disk="false", disk_legs=ad.parse_disk_legs(LEGS)), [])
         self.assertEqual(ad.disk_message("false", ad.parse_disk_legs(LEGS)), "")
@@ -123,6 +128,23 @@ class DiskLegs(unittest.TestCase):
         self.assertIn("SSH unreachable (or secrets missing), disk not checked, on: hosting-vps", msg)
         self.assertIn("HOST KEY MISMATCH (or no pinned key), disk not checked, on: ovh-devops-001", msg)
         self.assertNotIn("cause not reported", msg)
+
+    def test_exclude_reboot_keeps_unknown_cause_critical(self):
+        self.assertEqual(ad.disk_message("true", [], exclude_reboot=True), ad.DISK_FALLBACK)
+        self.assertEqual(ad.disk_message("true", [], reboot_only=True), "")
+
+    def test_exclude_reboot_removes_routine_lines_and_footer(self):
+        legs = [("ovh-staging", "reboot")]
+        self.assertEqual(ad.disk_message("true", legs, exclude_reboot=True), "")
+        mixed = legs + [("hosting-vps", "disk")]
+        message = ad.disk_message("true", mixed, exclude_reboot=True)
+        self.assertIn("Disk over threshold on: hosting-vps", message)
+        self.assertNotIn("Reboot required", message)
+        routine = ad.disk_message("true", mixed, reboot_only=True)
+        self.assertIn("Reboot required", routine)
+        self.assertIn("ovh-staging", routine)
+        self.assertNotIn("Disk over threshold", routine)
+        self.assertNotIn("clear space", routine)
 
     def test_keys_carry_no_usage(self):
         # Fingerprint = keys only: usage % and threshold never enter a key.
@@ -529,6 +551,18 @@ class Wiring(unittest.TestCase):
         self.assertIn("quiet_unless_online:", call)
         dispatch = restart[restart.index("  workflow_dispatch:"):restart.index("  workflow_call:")]
         self.assertNotIn("quiet_unless_online", dispatch)   # manual runs keep the failure notice
+
+    def test_routine_digest_is_separate_and_delivery_guarded(self):
+        job = self.alert_job()
+        self.assertIn("ops/routine_digest.py", job)
+        self.assertIn("--incomplete \"$INCOMPLETE\"", job)
+        self.assertIn("SCHEDULER_ROUTINE_MESSAGE", job)
+        self.assertIn("routine-new-state.json", job)
+        send = job.index("bash ops/notify-telegram.sh < \"$RUNNER_TEMP/routine-send.txt\"")
+        adopt = job.index("cp \"$RUNNER_TEMP/routine-new-state.json\" .runner-health/routine-state.json", send)
+        self.assertIn("if [ \"$rrc\" -eq 0 ]", job[send:adopt])
+        self.assertIn("stale run(s)", job)
+        self.assertNotIn("stale-runs", job)
 
     def test_restart_liveness_wired_into_alert(self):
         # OPS-48 (PR #24 rework): the alert job runs restart_liveness.py
