@@ -8,7 +8,7 @@ then asks this helper whether to send it:
   alert_dedupe.py decide --state STATE.json --new-state NEW.json \
       --message MSG.txt --out SEND.txt --run-url URL \
       [--any-offline true] [--offline-runners JSON] [--disk true] [--disk-legs LEGS] \
-      [--stale-count N] [--stale-summary TEXT] [--scheduler-keys TEXT] \
+      [--stale-count N] [--stale-summary TEXT] [--stale-keys FILE] [--scheduler-keys TEXT] \
       [--restart-keys KEYS] [--incomplete true] [--restart-incomplete true]
       [--test-alert true] [--repeat-min 360]
 
@@ -23,8 +23,9 @@ counts and timestamps in the message don't re-page:
                                                   no pinned key (never connected)
   disk                                            FALLBACK: a check-disk leg failed but the
                                                   failed legs could not be listed (OPS-45)
-  stale:<summary line>                            one per listed stale run (repo, name,
-                                                  start time: stable while it is stuck)
+  stale-run:<repo>:<run id>                       one per stale run, stable identity;
+                                                  title, start time and URL are display only
+  stale:<summary line>                            legacy prose key when no run id is available
   scheduler:<level>:<workflow>:<quiet slots>      from dispatch_liveness.py --keys (the
                                                   h/e counts are not part of it)
   restart-path-failing:<runner>                  the auto-restart path is broken:
@@ -182,9 +183,12 @@ def disk_message(disk, legs, exclude_reboot=False, reboot_only=False):
               " access problem the leg names (OPS-75).")
 
 
+STALE_KEY = re.compile(r"^stale-run:.+:[0-9]+$")
+
+
 def condition_keys(any_offline="", offline_runners="", disk="", stale_count="",
                    stale_summary="", scheduler_keys="", disk_legs=None,
-                   restart_keys=""):
+                   restart_keys="", stale_keys=""):
     keys = set()
     if truthy(any_offline):
         try:
@@ -203,11 +207,17 @@ def condition_keys(any_offline="", offline_runners="", disk="", stale_count="",
         if not disk_legs:
             keys.add("disk")
     if str(stale_count).strip() not in ("", "0"):
-        # The summary joins lines with a literal "\n" (jq join("\\n")); accept both.
-        lines = [ln.strip() for part in (stale_summary or "").split("\\n")
-                 for ln in part.splitlines()]
-        lines = [ln for ln in lines if ln]
-        keys |= {f"stale:{ln}" for ln in lines} or {f"stale:count={stale_count}"}
+        # Stable run IDs are the identity. Prose-only legacy input remains supported
+        # for callers that have not supplied a keys file yet.
+        stable = {ln.strip() for ln in (stale_keys or "").splitlines()
+                  if STALE_KEY.fullmatch(ln.strip())}
+        if stable:
+            keys |= stable
+        else:
+            lines = [ln.strip() for part in (stale_summary or "").split("\\n")
+                     for ln in part.splitlines()]
+            lines = [ln for ln in lines if ln]
+            keys |= {f"stale:{ln}" for ln in lines} or {f"stale:count={stale_count}"}
     for ln in (scheduler_keys or "").splitlines():
         if ln.strip().startswith("scheduler:WARNING:"):
             keys.add(ln.strip())
@@ -333,6 +343,7 @@ def main(argv=None):
     p.add_argument("--disk-legs", default="")
     p.add_argument("--stale-count", default="")
     p.add_argument("--stale-summary", default="")
+    p.add_argument("--stale-keys", default="")
     p.add_argument("--scheduler-keys", default="")
     p.add_argument("--restart-keys", default="")
     p.add_argument("--incomplete", default="")
@@ -364,7 +375,8 @@ def main(argv=None):
     keys = condition_keys(a.any_offline, a.offline_runners, a.disk, a.stale_count,
                           a.stale_summary, a.scheduler_keys,
                           parse_disk_legs(read_optional(a.disk_legs)),
-                          restart_keys=read_optional(a.restart_keys) or "")
+                          restart_keys=read_optional(a.restart_keys) or "",
+                          stale_keys=read_optional(a.stale_keys) or "")
     inc = truthy(a.incomplete)
     rinc = truthy(a.restart_incomplete)
     # The same carry decide() applies: the logged count is what was really

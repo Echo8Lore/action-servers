@@ -244,6 +244,7 @@ jobs:
     outputs:
       stale_count: ${{ steps.check.outputs.stale_count }}
       stale_summary: ${{ steps.check.outputs.stale_summary }}
+      stale_keys: ${{ steps.check.outputs.stale_keys }}
     steps:
       - uses: actions/checkout@v5
       - name: Detect stale runs
@@ -253,44 +254,56 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
-            { echo 'stale_count=0'; echo 'stale_summary='; } >> "$GITHUB_OUTPUT"; exit 0
+            echo '::error::stale jobs: no RUNNER_HEALTH_PAT; not checked'
+            exit 1
           fi
           INV=$(yq -o=json '.' fleet/inventory.yml)
-          OWNER='${{ github.repository_owner }}'
 
           # Repos to inspect: explicit repo-scope targets + all repos in any org scope.
-          REPOS=$(echo "$INV" | jq -r '[.runners[] | select(.scope=="repo") | .target] | unique[]')
-          ORGS=$(echo "$INV" | jq -r '[.runners[] | select(.scope=="org") | .target] | unique[]')
-          for org in $ORGS; do
-            MORE=$(gh api --paginate "orgs/${org}/repos" --jq '.[].full_name' 2>/dev/null || true)
-            REPOS=$(printf "%s\n%s" "$REPOS" "$MORE")
-          done
-          REPOS=$(echo "$REPOS" | sort -u | sed '/^$/d')
+          # An org enumeration error is incomplete, never an empty healthy result.
+          REPOS_FILE="$RUNNER_TEMP/stale-repos.txt"
+          TARGETS="$RUNNER_TEMP/stale-targets.txt"
+          ORG_REPOS="$RUNNER_TEMP/stale-org-repos.txt"
+          : > "$REPOS_FILE"
+          echo "$INV" | jq -r '[.runners[].target] | unique[]' > "$TARGETS"
+          while read -r target; do
+            case "$target" in
+              */*) printf '%s\n' "$target" >> "$REPOS_FILE" ;;
+              *)
+                if ! gh api --paginate "orgs/${target}/repos" --jq '.[].full_name' \
+                     > "$ORG_REPOS"; then
+                  echo "::error::stale jobs: cannot enumerate org ${target}; not checked"
+                  exit 1
+                fi
+                cat "$ORG_REPOS" >> "$REPOS_FILE"
+                ;;
+            esac
+          done < "$TARGETS"
+          sort -u "$REPOS_FILE" -o "$REPOS_FILE"
 
-          THRESHOLD=$(date -u -d '60 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
-          STALE='[]'
-          for repo in $REPOS; do
-            RAW=$(mktemp)
-            if gh api "repos/${repo}/actions/runs?status=in_progress&per_page=100" > "$RAW" 2>/dev/null; then
-              # Age by run_started_at (this attempt's start): re-runs keep the
-              # original run's created_at, so a fresh re-run of an old run would
-              # look instantly >60min stale (OPS-73). created_at is only the
-              # null-fallback (queued runs).
-              ITEMS=$(jq -c --arg th "$THRESHOLD" --arg r "$repo" \
-                '[.workflow_runs[] | select((.run_started_at // .created_at) < $th) | {repo:$r, name, created_at, run_started_at, html_url}]' "$RAW" 2>/dev/null || echo '[]')
-              STALE=$(jq -c -n --argjson a "$STALE" --argjson b "$ITEMS" '$a + $b')
-            fi
-            rm -f "$RAW"
-          done
+          STALE_KEYS="$RUNNER_TEMP/stale-keys.txt"
+          STALE_SUMMARY="$RUNNER_TEMP/stale-summary.txt"
+          STALE_INCOMPLETE="$RUNNER_TEMP/stale-incomplete.txt"
+          python3 ops/stale_jobs.py scan \
+            --repos-file "$REPOS_FILE" --message "$STALE_SUMMARY" --keys "$STALE_KEYS" \
+            --incomplete "$STALE_INCOMPLETE"
 
-          COUNT=$(echo "$STALE" | jq 'length')
-          echo "stale_count=${COUNT}" >> "$GITHUB_OUTPUT"
+          COUNT=$(wc -l < "$STALE_KEYS")
+          {
+            echo "stale_count=${COUNT}"
+            echo 'stale_summary<<STALE_SUMMARY_EOF'
+            cat "$STALE_SUMMARY"
+            echo 'STALE_SUMMARY_EOF'
+            echo 'stale_keys<<STALE_KEYS_EOF'
+            cat "$STALE_KEYS"
+            echo 'STALE_KEYS_EOF'
+          } >> "$GITHUB_OUTPUT"
           if [ "$COUNT" -gt 0 ]; then
-            SUMMARY=$(echo "$STALE" | jq -r '[.[0:5][] | "  - \(.repo): \(.name) — started \(.run_started_at // .created_at) — \(.html_url)"] | join("\n")')
-            echo "stale_summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
             echo "::warning::${COUNT} stale run(s) >60min"
-          else
-            echo "stale_summary=" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qx true "$STALE_INCOMPLETE"; then
+            echo '::error::stale jobs: one or more checks could not complete; not healthy'
+            exit 1
           fi
 
   # ── Are the fleet-dispatch timers still firing? (OPS-23) ─────────────────
@@ -391,6 +404,7 @@ jobs:
           DISK_WARNING: ${{ needs.check-disk.result == 'failure' }}
           STALE_COUNT: ${{ needs.check-stale-jobs.outputs.stale_count }}
           STALE_SUMMARY: ${{ needs.check-stale-jobs.outputs.stale_summary }}
+          STALE_KEYS: ${{ needs.check-stale-jobs.outputs.stale_keys }}
           # Scheduler NOTICE is routine; WARNING and stale-run HIGH alerts stay immediate.
           SCHEDULER_MESSAGE: ${{ needs.check-scheduler.outputs.message }}
           SCHEDULER_ROUTINE_MESSAGE: ${{ needs.check-scheduler.outputs.routine_message }}
@@ -421,6 +435,10 @@ jobs:
               rm -f "$DISK_LEGS"
             fi
           fi
+
+          # Stable run IDs are restored from check-stale-jobs; prose is display only.
+          STALE_KEYS_FILE="$RUNNER_TEMP/stale-keys.txt"
+          printf '%s\n' "$STALE_KEYS" > "$STALE_KEYS_FILE"
 
           # Did the auto-restart path itself fail? (OPS-48) auto-restart below
           # calls runner-restart (quiet mode) for every offline runner, and a
@@ -523,6 +541,7 @@ jobs:
             --any-offline "$ANY_OFFLINE" --offline-runners="$OFFLINE_RUNNERS" \
             --disk "$DISK_WARNING" --disk-legs "$DISK_LEGS" \
             --stale-count "$STALE_COUNT" --stale-summary="$STALE_SUMMARY" \
+            --stale-keys "$STALE_KEYS_FILE" \
             --scheduler-keys="$SCHEDULER_KEYS" \
             --restart-keys "$RESTART_KEYS" \
             --incomplete "$INCOMPLETE" --restart-incomplete "$RESTART_INC" \

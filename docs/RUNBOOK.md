@@ -151,7 +151,15 @@ no repo activity.
 
 ## Stale jobs
 
-The monitor flags in-progress runs older than 60 min. To clear one:
+The monitor flags runs whose oldest queued or active job has lasted over 60 min. Aging
+uses each active job's own start time, so a long-running run does not look wedged merely
+because an earlier job finished hours ago. A run with no active job falls back to its run
+start; an unreadable run or job list marks the check incomplete and fails closed rather
+than reporting a healthy fleet.
+
+Dedupe keys contain only `repo` and stable run ID. Titles, counts, timestamps and URLs are
+display only and cannot re-page an unchanged incident. To clear one after checking its
+active jobs and runner:
 ```bash
 gh run cancel <run-id> -R <owner>/<repo>
 ```
