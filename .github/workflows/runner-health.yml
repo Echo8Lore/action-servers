@@ -33,11 +33,9 @@ name: Runner Health Monitor
 # runs on a GitHub-hosted runner, so it never depends on a host it monitors.
 #
 # check-scheduler watches the timers: it counts this workflow's and queue-watchdog's
-# recent workflow_dispatch runs per slot (ops/dispatch_liveness.py) and adds "scheduler
-# degraded: dispatch timers not firing" (both slots silent) or a half-rate NOTICE (one
-# slot silent) to the alert, deduplicated like every alert (see the alert job). It
-# runs only when the repo variable FLEET_DISPATCH_ENABLED is 'true', set after the
-# timers are installed (docs/RUNBOOK.md), so it cannot false-alarm before then.
+# recent workflow_dispatch runs per slot (ops/dispatch_liveness.py). Both slots silent
+# is a critical WARNING; one slot silent is a routine NOTICE held for the daily digest.
+# It runs only when FLEET_DISPATCH_ENABLED is 'true', set after the timers are installed.
 
 on:
   schedule:
@@ -244,6 +242,7 @@ jobs:
     outputs:
       stale_count: ${{ steps.check.outputs.stale_count }}
       stale_summary: ${{ steps.check.outputs.stale_summary }}
+      stale_keys: ${{ steps.check.outputs.stale_keys }}
     steps:
       - uses: actions/checkout@v5
       - name: Detect stale runs
@@ -253,44 +252,56 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
-            { echo 'stale_count=0'; echo 'stale_summary='; } >> "$GITHUB_OUTPUT"; exit 0
+            echo '::error::stale jobs: no RUNNER_HEALTH_PAT; not checked'
+            exit 1
           fi
           INV=$(yq -o=json '.' fleet/inventory.yml)
-          OWNER='${{ github.repository_owner }}'
 
           # Repos to inspect: explicit repo-scope targets + all repos in any org scope.
-          REPOS=$(echo "$INV" | jq -r '[.runners[] | select(.scope=="repo") | .target] | unique[]')
-          ORGS=$(echo "$INV" | jq -r '[.runners[] | select(.scope=="org") | .target] | unique[]')
-          for org in $ORGS; do
-            MORE=$(gh api --paginate "orgs/${org}/repos" --jq '.[].full_name' 2>/dev/null || true)
-            REPOS=$(printf "%s\n%s" "$REPOS" "$MORE")
-          done
-          REPOS=$(echo "$REPOS" | sort -u | sed '/^$/d')
+          # An org enumeration error is incomplete, never an empty healthy result.
+          REPOS_FILE="$RUNNER_TEMP/stale-repos.txt"
+          TARGETS="$RUNNER_TEMP/stale-targets.txt"
+          ORG_REPOS="$RUNNER_TEMP/stale-org-repos.txt"
+          : > "$REPOS_FILE"
+          echo "$INV" | jq -r '[.runners[].target] | unique[]' > "$TARGETS"
+          while read -r target; do
+            case "$target" in
+              */*) printf '%s\n' "$target" >> "$REPOS_FILE" ;;
+              *)
+                if ! gh api --paginate "orgs/${target}/repos" --jq '.[].full_name' \
+                     > "$ORG_REPOS"; then
+                  echo "::error::stale jobs: cannot enumerate org ${target}; not checked"
+                  exit 1
+                fi
+                cat "$ORG_REPOS" >> "$REPOS_FILE"
+                ;;
+            esac
+          done < "$TARGETS"
+          sort -u "$REPOS_FILE" -o "$REPOS_FILE"
 
-          THRESHOLD=$(date -u -d '60 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
-          STALE='[]'
-          for repo in $REPOS; do
-            RAW=$(mktemp)
-            if gh api "repos/${repo}/actions/runs?status=in_progress&per_page=100" > "$RAW" 2>/dev/null; then
-              # Age by run_started_at (this attempt's start): re-runs keep the
-              # original run's created_at, so a fresh re-run of an old run would
-              # look instantly >60min stale (OPS-73). created_at is only the
-              # null-fallback (queued runs).
-              ITEMS=$(jq -c --arg th "$THRESHOLD" --arg r "$repo" \
-                '[.workflow_runs[] | select((.run_started_at // .created_at) < $th) | {repo:$r, name, created_at, run_started_at, html_url}]' "$RAW" 2>/dev/null || echo '[]')
-              STALE=$(jq -c -n --argjson a "$STALE" --argjson b "$ITEMS" '$a + $b')
-            fi
-            rm -f "$RAW"
-          done
+          STALE_KEYS="$RUNNER_TEMP/stale-keys.txt"
+          STALE_SUMMARY="$RUNNER_TEMP/stale-summary.txt"
+          STALE_INCOMPLETE="$RUNNER_TEMP/stale-incomplete.txt"
+          python3 ops/stale_jobs.py scan \
+            --repos-file "$REPOS_FILE" --message "$STALE_SUMMARY" --keys "$STALE_KEYS" \
+            --incomplete "$STALE_INCOMPLETE"
 
-          COUNT=$(echo "$STALE" | jq 'length')
-          echo "stale_count=${COUNT}" >> "$GITHUB_OUTPUT"
+          COUNT=$(wc -l < "$STALE_KEYS")
+          {
+            echo "stale_count=${COUNT}"
+            echo 'stale_summary<<STALE_SUMMARY_EOF'
+            cat "$STALE_SUMMARY"
+            echo 'STALE_SUMMARY_EOF'
+            echo 'stale_keys<<STALE_KEYS_EOF'
+            cat "$STALE_KEYS"
+            echo 'STALE_KEYS_EOF'
+          } >> "$GITHUB_OUTPUT"
           if [ "$COUNT" -gt 0 ]; then
-            SUMMARY=$(echo "$STALE" | jq -r '[.[0:5][] | "  - \(.repo): \(.name) — started \(.run_started_at // .created_at) — \(.html_url)"] | join("\n")')
-            echo "stale_summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
             echo "::warning::${COUNT} stale run(s) >60min"
-          else
-            echo "stale_summary=" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qx true "$STALE_INCOMPLETE"; then
+            echo '::error::stale jobs: one or more checks could not complete; not healthy'
+            exit 1
           fi
 
   # ── Are the fleet-dispatch timers still firing? (OPS-23) ─────────────────
@@ -304,6 +315,7 @@ jobs:
     outputs:
       message: ${{ steps.check.outputs.message }}
       routine_message: ${{ steps.check.outputs.routine_message }}
+      routine_keys: ${{ steps.check.outputs.routine_keys }}
       keys: ${{ steps.check.outputs.keys }}
     steps:
       - uses: actions/checkout@v5
@@ -319,6 +331,7 @@ jobs:
             --schedule ops/systemd/fleet-dispatch.schedule \
             --repo "$GITHUB_REPOSITORY" --message "$RUNNER_TEMP/scheduler.txt" \
             --routine-message "$RUNNER_TEMP/scheduler-routine.txt" \
+            --routine-keys "$RUNNER_TEMP/scheduler-routine-keys.txt" \
             --keys "$RUNNER_TEMP/scheduler-keys.txt"
           {
             echo 'message<<SCHEDULER_EOF'
@@ -326,6 +339,9 @@ jobs:
             echo 'SCHEDULER_EOF'
             echo 'routine_message<<SCHEDULER_EOF'
             cat "$RUNNER_TEMP/scheduler-routine.txt"
+            echo 'SCHEDULER_EOF'
+            echo 'routine_keys<<SCHEDULER_EOF'
+            cat "$RUNNER_TEMP/scheduler-routine-keys.txt"
             echo 'SCHEDULER_EOF'
             echo 'keys<<SCHEDULER_EOF'
             cat "$RUNNER_TEMP/scheduler-keys.txt"
@@ -391,9 +407,11 @@ jobs:
           DISK_WARNING: ${{ needs.check-disk.result == 'failure' }}
           STALE_COUNT: ${{ needs.check-stale-jobs.outputs.stale_count }}
           STALE_SUMMARY: ${{ needs.check-stale-jobs.outputs.stale_summary }}
+          STALE_KEYS: ${{ needs.check-stale-jobs.outputs.stale_keys }}
           # Scheduler NOTICE is routine; WARNING and stale-run HIGH alerts stay immediate.
           SCHEDULER_MESSAGE: ${{ needs.check-scheduler.outputs.message }}
           SCHEDULER_ROUTINE_MESSAGE: ${{ needs.check-scheduler.outputs.routine_message }}
+          SCHEDULER_ROUTINE_KEYS: ${{ needs.check-scheduler.outputs.routine_keys }}
           SCHEDULER_KEYS: ${{ needs.check-scheduler.outputs.keys }}
           # "No condition" only means "healthy" when the checks really ran: a failed
           # check job -- or a restart-path check that could not complete (the
@@ -421,6 +439,10 @@ jobs:
               rm -f "$DISK_LEGS"
             fi
           fi
+
+          # Stable run IDs are restored from check-stale-jobs; prose is display only.
+          STALE_KEYS_FILE="$RUNNER_TEMP/stale-keys.txt"
+          printf '%s\n' "$STALE_KEYS" > "$STALE_KEYS_FILE"
 
           # Did the auto-restart path itself fail? (OPS-48) auto-restart below
           # calls runner-restart (quiet mode) for every offline runner, and a
@@ -472,17 +494,16 @@ jobs:
             MESSAGE="${MESSAGE}${RESTART_MESSAGE}\n\n"
           fi
           ROUTINE_MESSAGE='{}'
+          printf '%s\n' '{}' > "$RUNNER_TEMP/routine-empty.json"
+          printf '%s\n' '{}' > "$RUNNER_TEMP/routine-disk.json"
+          printf '%s\n' '{}' > "$RUNNER_TEMP/routine-scheduler.json"
           if [ "$DISK_WARNING" = "true" ]; then
             CRITICAL_DISK_TEXT=$(python3 ops/alert_dedupe.py disk-message --disk true --legs "$DISK_LEGS" --exclude-reboot true) \
               || CRITICAL_DISK_TEXT="WARNING - Disk check failed"
-            ROUTINE_DISK_TEXT=$(python3 ops/alert_dedupe.py disk-message --disk true --legs "$DISK_LEGS" --reboot-only true) \
-              || ROUTINE_DISK_TEXT=""
             if [ -n "$CRITICAL_DISK_TEXT" ]; then
               MESSAGE="${MESSAGE}${CRITICAL_DISK_TEXT}\n\n"
             fi
-            if [ -n "$ROUTINE_DISK_TEXT" ]; then
-              ROUTINE_MESSAGE=$(python3 -c 'import json,sys; print(json.dumps({"reboot":sys.stdin.read()}))' <<< "$ROUTINE_DISK_TEXT")
-            fi
+            python3 ops/routine_messages.py disk --legs "$DISK_LEGS" --out "$RUNNER_TEMP/routine-disk.json"
           fi
           if [ -n "$STALE_COUNT" ] && [ "$STALE_COUNT" != "0" ]; then
             MESSAGE="${MESSAGE}HIGH - ${STALE_COUNT} stale run(s) (>60min):\n${STALE_SUMMARY}\nAction: check the run's runner or cancel it - in progress >60min is likely wedged.\n\n"
@@ -490,10 +511,10 @@ jobs:
           if [ -n "$SCHEDULER_MESSAGE" ]; then
             MESSAGE="${MESSAGE}${SCHEDULER_MESSAGE}\n\n"
           fi
-          if [ -n "$SCHEDULER_ROUTINE_MESSAGE" ]; then
-            ROUTINE_MESSAGE=$(python3 -c 'import json,sys; base=json.loads(sys.argv[1]); base["scheduler-notice"]=sys.argv[2]; print(json.dumps(base))' "$ROUTINE_MESSAGE" "$SCHEDULER_ROUTINE_MESSAGE")
-          fi
-          printf '%s\n' "$ROUTINE_MESSAGE" > "$RUNNER_TEMP/routine-message.json"
+          printf '%s\n' "$SCHEDULER_ROUTINE_KEYS" > "$RUNNER_TEMP/scheduler-routine-keys.txt"
+          printf '%s\n' "$SCHEDULER_ROUTINE_MESSAGE" > "$RUNNER_TEMP/scheduler-routine.txt"
+          python3 ops/routine_messages.py scheduler --keys "$RUNNER_TEMP/scheduler-routine-keys.txt" --message "$RUNNER_TEMP/scheduler-routine.txt" --out "$RUNNER_TEMP/routine-scheduler.json"
+          python3 ops/routine_messages.py merge --inputs "$RUNNER_TEMP/routine-empty.json" "$RUNNER_TEMP/routine-disk.json" "$RUNNER_TEMP/routine-scheduler.json" --out "$RUNNER_TEMP/routine-message.json"
 
           if [ "$TEST_ALERT" = "true" ]; then
             rc=0
@@ -523,6 +544,7 @@ jobs:
             --any-offline "$ANY_OFFLINE" --offline-runners="$OFFLINE_RUNNERS" \
             --disk "$DISK_WARNING" --disk-legs "$DISK_LEGS" \
             --stale-count "$STALE_COUNT" --stale-summary="$STALE_SUMMARY" \
+            --stale-keys "$STALE_KEYS_FILE" \
             --scheduler-keys="$SCHEDULER_KEYS" \
             --restart-keys "$RESTART_KEYS" \
             --incomplete "$INCOMPLETE" --restart-incomplete "$RESTART_INC" \
@@ -545,27 +567,36 @@ jobs:
             cp "$RUNNER_TEMP/new-state.json" .runner-health/state.json
           fi
 
-          # Routine items are a separate channel. Their state advances only when
-          # Telegram accepts the daily digest; a failed send is retried next run.
+          # Pending findings are saved after every evaluation, including incomplete
+          # checks. Only a successful Telegram send finalizes the day and moves the
+          # prepared findings into the reported set.
           rrc=0
-          python3 ops/routine_digest.py \
+          python3 ops/routine_digest.py decide \
             --state .runner-health/routine-state.json \
-            --new-state "$RUNNER_TEMP/routine-new-state.json" \
+            --new-state "$RUNNER_TEMP/routine-evaluation.json" \
             --message "$RUNNER_TEMP/routine-message.json" \
             --out "$RUNNER_TEMP/routine-send.txt" --run-url "$RUN_URL" \
             --incomplete "$INCOMPLETE" || rrc=$?
           if [ "$rrc" -ne 0 ]; then
             echo "::warning::routine digest helper failed (exit $rrc); keeping routine state"
-          elif [ -s "$RUNNER_TEMP/routine-send.txt" ]; then
+          else
+            cp "$RUNNER_TEMP/routine-evaluation.json" .runner-health/routine-state.json
+          fi
+          if [ "$rrc" -eq 0 ] && [ -s "$RUNNER_TEMP/routine-send.txt" ]; then
             rrc=0
             bash ops/notify-telegram.sh < "$RUNNER_TEMP/routine-send.txt" || rrc=$?
             if [ "$rrc" -eq 0 ]; then
-              cp "$RUNNER_TEMP/routine-new-state.json" .runner-health/routine-state.json
+              python3 ops/routine_digest.py finalize \
+                --state .runner-health/routine-state.json \
+                --new-state "$RUNNER_TEMP/routine-finalized.json" || rrc=$?
+              if [ "$rrc" -eq 0 ]; then
+                cp "$RUNNER_TEMP/routine-finalized.json" .runner-health/routine-state.json
+              else
+                echo "::warning::routine digest finalization failed (exit $rrc); pending state kept"
+              fi
             else
-              echo "::warning::Routine digest not delivered (exit $rrc); retrying next run"
+              echo "::warning::Routine digest not delivered (exit $rrc); pending findings kept for retry"
             fi
-          else
-            cp "$RUNNER_TEMP/routine-new-state.json" .runner-health/routine-state.json
           fi
           exit "${TEST_FAILED:-0}"
 

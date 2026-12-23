@@ -33,8 +33,8 @@ this very minute but not created yet is not expected. Failures to read the API w
 alert nothing: this check must never be the thing that pages falsely.
 
 KEYS.txt gets one line per finding, `scheduler:<level>:<workflow>:<quiet slots>` (no
-counts), for runner-health's alert dedupe (ops/alert_dedupe.py): a finding pages once,
-not again every run just because a count moved.
+counts). Only WARNING keys feed the critical dedupe; routine NOTICE text uses its own
+stable condition key for the daily digest.
 
 Public repo, public log: the log carries workflow names, slot letters, inventory host
 ids and counts only.
@@ -217,6 +217,7 @@ def main(argv=None):
     p.add_argument("--repo", required=True)
     p.add_argument("--message", required=True)
     p.add_argument("--routine-message")
+    p.add_argument("--routine-keys")
     p.add_argument("--keys")
     p.add_argument("--window-min", type=int, default=DEFAULT_WINDOW_MIN)
     a = ap.parse_args(argv)
@@ -226,6 +227,8 @@ def main(argv=None):
     pathlib.Path(a.message).write_text("")
     if a.routine_message:
         pathlib.Path(a.routine_message).write_text("")
+    if a.routine_keys:
+        pathlib.Path(a.routine_keys).write_text("")
     if a.keys:
         pathlib.Path(a.keys).write_text("")
     token = os.environ.get("GH_TOKEN", "")
@@ -240,8 +243,14 @@ def main(argv=None):
         pathlib.Path(a.message).write_text("\n\n".join(critical) + ("\n" if critical else ""))
         if a.routine_message:
             pathlib.Path(a.routine_message).write_text("\n\n".join(routine) + ("\n" if routine else ""))
+        if a.routine_keys:
+            pathlib.Path(a.routine_keys).write_text("".join(
+                f"{k}\n" for level, _, k in findings if level == "NOTICE"
+            ))
         if a.keys:
-            pathlib.Path(a.keys).write_text("".join(f"{k}\n" for _, _, k in findings))
+            pathlib.Path(a.keys).write_text("".join(
+                f"{k}\n" for level, _, k in findings if level == "WARNING"
+            ))
     else:
         log("dispatch timers firing on every slot.")
     return 0

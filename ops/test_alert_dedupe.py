@@ -56,6 +56,26 @@ class Keys(unittest.TestCase):
         self.assertEqual(ad.condition_keys(stale_count="3"), ["stale:count=3"])
         self.assertEqual(ad.condition_keys(stale_count="0", stale_summary="x"), [])
 
+    def test_stale_run_keys_ignore_changing_prose_and_counts(self):
+        first = ad.condition_keys(
+            stale_count="1",
+            stale_summary="  - o/a: CI — started 00:20 — https://example.test/1",
+            stale_keys="stale-run:o/a:123\njunk\n",
+        )
+        second = ad.condition_keys(
+            stale_count="99",
+            stale_summary="  - o/a: renamed CI — started 03:59 — https://example.test/999",
+            stale_keys="stale-run:o/a:123\n",
+        )
+        self.assertEqual(first, ["stale-run:o/a:123"])
+        self.assertEqual(second, first)
+        self.assertEqual(ad.fingerprint(first), ad.fingerprint(second))
+
+    def test_stable_and_legacy_keys_do_not_mix(self):
+        keys = ad.condition_keys(stale_count="2", stale_summary="legacy",
+                                 stale_keys="stale-run:o/a:123\nstale-run:o/b:456\n")
+        self.assertEqual(keys, ["stale-run:o/a:123", "stale-run:o/b:456"])
+
     def test_scheduler_keys_only(self):
         self.assertEqual(ad.condition_keys(scheduler_keys="scheduler:WARNING:runner-health.yml:b\n\njunk\n"),
                          ["scheduler:WARNING:runner-health.yml:b"])
@@ -544,6 +564,23 @@ class Wiring(unittest.TestCase):
         perms = RUNNER_HEALTH.read_text().split("\npermissions:\n", 1)[1].split("\n\n", 1)[0]
         self.assertRegex(perms, r"actions: (read|write)")
 
+    def test_stale_jobs_outputs_reach_stable_dedupe_keys(self):
+        job = self.alert_job()
+        self.assertIn("STALE_KEYS: ${{ needs.check-stale-jobs.outputs.stale_keys }}", job)
+        self.assertIn('printf \'%s\\n\' "$STALE_KEYS" > "$STALE_KEYS_FILE"', job)
+        self.assertIn('--stale-keys "$STALE_KEYS_FILE"', job)
+        self.assertNotIn('STALE_KEYS="$RUNNER_TEMP/stale-keys.txt"', job)
+
+    def test_stale_check_fails_closed_and_uses_active_job_helper(self):
+        text = RUNNER_HEALTH.read_text()
+        start = text.index("\n  check-stale-jobs:\n")
+        end = text.index("\n  check-scheduler:", start)
+        check = text[start:end]
+        self.assertIn("python3 ops/stale_jobs.py scan", check)
+        self.assertIn("exit 1", check)
+        self.assertIn("grep -qx true \"$STALE_INCOMPLETE\"", check)
+        self.assertIn("stale_keys: ${{ steps.check.outputs.stale_keys }}", check)
+
     def test_restart_quiet_flag_from_runner_health(self):
         self.assertIn("quiet_unless_online: true", RUNNER_HEALTH.read_text())
         restart = RUNNER_RESTART.read_text()
@@ -556,11 +593,14 @@ class Wiring(unittest.TestCase):
         job = self.alert_job()
         self.assertIn("ops/routine_digest.py", job)
         self.assertIn("--incomplete \"$INCOMPLETE\"", job)
-        self.assertIn("SCHEDULER_ROUTINE_MESSAGE", job)
-        self.assertIn("routine-new-state.json", job)
+        self.assertIn("SCHEDULER_ROUTINE_KEYS", job)
+        self.assertIn("python3 ops/routine_digest.py decide", job)
+        self.assertIn("routine-evaluation.json", job)
+        self.assertIn("cp \"$RUNNER_TEMP/routine-evaluation.json\" .runner-health/routine-state.json", job)
         send = job.index("bash ops/notify-telegram.sh < \"$RUNNER_TEMP/routine-send.txt\"")
-        adopt = job.index("cp \"$RUNNER_TEMP/routine-new-state.json\" .runner-health/routine-state.json", send)
-        self.assertIn("if [ \"$rrc\" -eq 0 ]", job[send:adopt])
+        finalize = job.index("python3 ops/routine_digest.py finalize", send)
+        adopted = job.index("cp \"$RUNNER_TEMP/routine-finalized.json\" .runner-health/routine-state.json", finalize)
+        self.assertIn("if [ \"$rrc\" -eq 0 ]", job[send:adopted])
         self.assertIn("stale run(s)", job)
         self.assertNotIn("stale-runs", job)
 
