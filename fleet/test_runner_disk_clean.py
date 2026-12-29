@@ -37,8 +37,8 @@ def diagnostic_assignments():
 class RunnerDiskCleanGuardTest(unittest.TestCase):
     def test_all_diagnostic_size_assignments_survive_du_failure(self):
         assignments = diagnostic_assignments()
-        # runner diag, tool/Playwright, npm/pip/yarn, and both /tmp tiers.
-        self.assertEqual(len(assignments), 5, assignments)
+        # runner diag, tool/Playwright, Chrome session dirs, npm/pip/yarn, and both /tmp tiers.
+        self.assertEqual(len(assignments), 6, assignments)
         self.assertTrue(any(name == "SZ2" for _, name, _ in assignments))
         for indent, name, body in assignments:
             with self.subTest(assignment=name, body=body):
@@ -72,7 +72,8 @@ priv() { command "$@"; }
 d=%s
 e=%s
 c=%s
-""" % (root / "runner", root / "tool", root / "cache")
+g=%s
+""" % (root / "runner", root / "tool", root / "cache", root / "chrome")
                     script += indent + name + "=$(" + body + ")\n"
                     script += "echo SURVIVED\n"
                     env = dict(os.environ)
