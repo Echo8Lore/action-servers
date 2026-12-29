@@ -19,6 +19,8 @@ name: Runner Disk Clean
 #   - runner diagnostics logs (_diag/*.log) older than 3 days
 #   - tool-cache entries (_work/_tool/*) older than 14 days
 #   - Playwright browser installs (~/.cache/ms-playwright/*) older than 14 days
+#   - Chrome for Testing headless session dirs
+#     (~/.cache/google-chrome-for-testing-headless/*) unmodified for 6 hours
 #   - the npm (_cacache) and pip caches (fully regenerable)
 #   - journald + apt caches, only if the SSH user is root or has passwordless sudo
 # It NEVER touches: the actions-runner install, _work worktrees (live or stale --
@@ -198,7 +200,7 @@ jobs:
           for d in $RUNNER_DIRS; do
             case "$d" in */_work) priv du -sh "$d"/*/* 2>/dev/null | sort -h | tail -8 || true ;; esac
           done
-          for h in $HOMES; do priv du -sh "$h/.npm" "$h/.cache/pip" "$h/.cache/ms-playwright" "$h/.cache/yarn" 2>/dev/null || true; done
+          for h in $HOMES; do priv du -sh "$h/.npm" "$h/.cache/pip" "$h/.cache/ms-playwright" "$h/.cache/google-chrome-for-testing-headless" "$h/.cache/yarn" 2>/dev/null || true; done
           df -h / | tail -1
 
           echo "--- clean (regenerable paths only) ---"
@@ -231,6 +233,19 @@ jobs:
                 fi
               done
             done
+
+            # Chrome for Testing leaves one user-data dir per headless launch and never
+            # removes it (OPS-382: 2,975 dirs, 28G on ovh-devops-001). A launch lives
+            # minutes, so a dir unmodified for 6 hours is dead; a running job's is not.
+            g="$h/.cache/google-chrome-for-testing-headless"
+            CNT3=$(priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -print 2>/dev/null | wc -l || true)
+            if [ "$CNT3" -gt 0 ]; then
+              SZ=$(priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1 || true)
+              echo "chrome session dirs >6h: ${CNT3} entry(ies), ${SZ} in $g"
+              if [ "$DRY" != "1" ]; then
+                priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -exec rm -rf -- {} + 2>/dev/null || true
+              fi
+            fi
 
             # npm and pip caches: fully regenerable.
             for c in "$h/.npm/_cacache" "$h/.cache/pip" "$h/.cache/yarn"; do
