@@ -137,13 +137,14 @@ The monitor warns at 85%. If a host fills repeatedly, tighten the prune schedule
 add a second host (see Scaling).
 
 **Runner Disk Clean** (`runner-disk-clean.yml`, OPS-267/OPS-300) clears regenerable
-runner cruft (old runner logs and tool cache, npm/pip caches, CI /tmp scratch older than
-6 h) on any host at or over its threshold. It runs daily at 04:41 UTC (all hosts, no dry
-run). On CI-2 only, scheduled runs also remove unused images older than 7 days when
-post-clean usage is above 80% and no containers are running. Between 80% and the normal
-cleanup threshold, only this image-prune check runs; normal file cleanup still waits for
-the threshold. The scheduled path does not prune build cache, containers, or use the
-broad system prune. Manual dry runs can preview old-image candidates with
+runner cruft (old runner logs and tool cache, npm/pip caches, CI /tmp scratch and Chrome
+session folders older than 6 h) on any host that is 70% full or more (OPS-348). It runs
+daily at 04:41 UTC (all hosts, no dry run). A host still at 85% or more afterwards fails
+its leg. From the home of the account the jobs run as, it removes only the Chrome session
+folders: running jobs use the browsers and package caches there. On CI-2 only, scheduled
+runs also remove unused images older than 7 days when post-clean usage is above 80% and
+no containers are running. The scheduled path does not prune build cache, containers, or
+use the broad system prune. Manual dry runs can preview old-image candidates with
 `gh workflow run runner-disk-clean.yml -f only=ovh-devops-001 -f dry_run=true`; manual
 non-dry runs do not invoke this new prune. The pre-existing `-f prune_docker=true`
 manual operator option remains separate. GitHub disables the schedule after 60 days with
