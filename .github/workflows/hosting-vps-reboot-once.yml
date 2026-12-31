@@ -1,0 +1,157 @@
+name: Hosting VPS Reboot Once
+
+# One-time restart of hosting-vps (the live weaponslore.com server) for a pending update,
+# approved by Caleb on 2026-12-31 for 2027-01-01 about 4 AM CT (OPS-52). To be removed
+# right after. The "Page only" ruling on OPS-52 still holds: nothing restarts a server by
+# itself, so this has no schedule and only runs when it is dispatched.
+#
+# It is a workflow because agents hold no SSH key for this host by design (OPS-28).
+# It does nothing outside 10:00-11:59 UTC (4:00-5:59 AM CT) on 2027-01-01, and nothing if
+# the restart flag is gone, so a second dispatch after a good restart is a no-op.
+# This repo is public: the log carries counts and states only, never ssh's stderr.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosting-vps-reboot-once
+  cancel-in-progress: false
+
+jobs:
+  reboot:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            fleet
+            ops
+          persist-credentials: false
+
+      - name: Restart hosting-vps once and check it comes back
+        env:
+          HOST_ID: hosting-vps
+          SSH_HOST: ${{ secrets.HOSTING_VPS_HOST }}
+          SSH_USER: ${{ secrets.HOSTING_VPS_USERNAME }}
+          SSH_KEY: ${{ secrets.HOSTING_VPS_SSH_KEY }}
+          SITE: https://weaponslore.com
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::hosting-vps: $1"; exit 1; }
+
+          in_window() {
+            local now; now=$(date -u +%s)
+            [ "$now" -ge "$(date -u -d '2027-01-01T10:00:00Z' +%s)" ] &&
+              [ "$now" -lt "$(date -u -d '2027-01-01T12:00:00Z' +%s)" ]
+          }
+          in_window || fail "outside the approved window (2027-01-01, 4:00 to 6:00 AM CT). Nothing was done."
+
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSH_KEY" ]; then
+            fail "SSH secrets not configured. Nothing was done."
+          fi
+          source fleet/pinned-ssh.sh
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          chmod 600 "$RUNNER_TEMP/key"
+          trap 'rm -f "$RUNNER_TEMP/key"' EXIT
+          pinned_ssh_opts "$HOST_ID" "$RUNNER_TEMP/key"
+          # The keepalives end a connection that the restart leaves hanging.
+          remote() {
+            ssh "${PINNED_SSH_OPTS[@]}" -n -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+              "${SSH_USER}@${SSH_HOST}" "$1" 2> "$RUNNER_TEMP/ssh.err"
+          }
+          site_ok() {
+            [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SITE")" = 200 ] &&
+              curl -sf --max-time 15 "$SITE/api/health" | grep -q '"status":"ok"'
+          }
+          BOOT_ID='cat /proc/sys/kernel/random/boot_id'
+          FLAG='if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi'
+          RUNNING='docker ps --filter status=running --format "{{.Names}}"'
+          POLICIES='docker inspect -f "{{.HostConfig.RestartPolicy.Name}}" $(docker ps -q)'
+          # Anchored, so it can't match the shell that runs it.
+          BUSY='pgrep -x dockerd >/dev/null || exit 1; if pgrep -x "rsync|dpkg|apt-get" >/dev/null || pgrep -f "^(sudo )?docker .*(build|up)( |\$)" >/dev/null; then echo yes; else echo no; fi'
+
+          # 1. Is a restart still pending? This is also the first connection, so it is
+          #    where a wrong host key stops the job.
+          rc=0
+          pending=$(remote "$FLAG") || rc=$?
+          pinned_ssh_check "$HOST_ID" "$rc" "$RUNNER_TEMP/ssh.err" || fail "could not connect (exit $rc). Nothing was done."
+          if [ "$pending" = no ]; then
+            echo "hosting-vps: no restart pending. Nothing was done."
+            exit 0
+          fi
+          [ "$pending" = yes ] || fail "could not read the restart flag. Nothing was done."
+
+          # 2. Is it safe right now? No deploy or package update under way, the site is up,
+          #    and every running container is set to start again by itself.
+          busy=$(remote "$BUSY") \
+            || fail "could not check for a deploy or update under way. Nothing was done."
+          [ "$busy" = no ] || fail "a deploy or package update is running. Nothing was done; dispatch again when it is finished."
+          before=$(remote "$RUNNING" | LC_ALL=C sort) || fail "could not list the containers. Nothing was done."
+          [ -n "$before" ] || fail "no containers are running, so something is already wrong. Nothing was done."
+          policies=$(remote "$POLICIES") \
+            || fail "could not read the containers' restart settings. Nothing was done."
+          if grep -qvxE 'always|unless-stopped' <<< "$policies"; then
+            fail "a running container would not start again by itself. Nothing was done."
+          fi
+          site_ok || fail "$SITE is not healthy before the restart. Nothing was done."
+          old_boot=$(remote "$BOOT_ID") || fail "could not read the boot id. Nothing was done."
+          [ -n "$old_boot" ] || fail "empty boot id. Nothing was done."
+          echo "hosting-vps: restart pending, site healthy, $(wc -l <<< "$before") containers running"
+
+          # 3. Restart. ssh often exits 255 because the server drops the connection, so the
+          #    new boot id decides whether it happened, whatever the exit code. The deploy check
+          #    runs again in the same command, so nothing can start in between.
+          in_window || fail "the approved window closed. Nothing was done."
+          rc=0
+          remote 'b=$('"$BUSY"') && [ "$b" = no ] || exit 75; if [ "$(id -u)" -eq 0 ]; then reboot; else sudo -n reboot; fi' || rc=$?
+          case "$rc" in
+            0|255) echo "hosting-vps: restart sent" ;;
+            75) fail "a deploy or package update started just now. Nothing was done." ;;
+            *) echo "::warning::hosting-vps: the restart command returned $rc; checking whether it restarted anyway" ;;
+          esac
+
+          # 4. Wait up to 10 minutes for it to come back with a new boot id.
+          end=$((SECONDS + 600)); new_boot=""
+          while [ "$SECONDS" -lt "$end" ]; do
+            sleep 10
+            new_boot=$(remote "$BOOT_ID") || new_boot=""
+            if [ -n "$new_boot" ] && [ "$new_boot" != "$old_boot" ]; then break; fi
+          done
+          if [ -z "$new_boot" ]; then
+            fail "did not come back over SSH within 10 minutes. $SITE may be down."
+          elif [ "$new_boot" = "$old_boot" ]; then
+            fail "is reachable but never restarted."
+          fi
+          echo "hosting-vps: back up after a restart"
+
+          # 5. Wait up to 5 minutes for the same containers and a healthy site.
+          end=$((SECONDS + 300)); missing=unknown
+          while [ "$SECONDS" -lt "$end" ]; do
+            if after=$(remote "$RUNNING" | LC_ALL=C sort); then
+              missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | wc -l)
+              if [ "$missing" -eq 0 ] && site_ok; then
+                echo "hosting-vps: all $(wc -l <<< "$before") containers running, $SITE healthy"
+                flag=$(remote "$FLAG") || flag=unknown
+                echo "hosting-vps: restart still required: $flag"
+                exit 0
+              fi
+            fi
+            sleep 10
+          done
+          fail "restarted, but not healthy after 5 minutes (containers missing: $missing). Check $SITE now."
+
+      - name: Telegram alert if it did not finish cleanly
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          printf '%s\n%s\n' "The one-time hosting-vps restart did not finish cleanly. Check https://weaponslore.com and this run:" "$RUN_URL" \
+            | bash ops/notify-telegram.sh
