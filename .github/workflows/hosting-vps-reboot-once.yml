@@ -70,10 +70,10 @@ jobs:
           }
           BOOT_ID='cat /proc/sys/kernel/random/boot_id'
           FLAG='if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi'
-          RUNNING='set -o pipefail; docker ps --format "{{.Names}}" | LC_ALL=C sort'
+          RUNNING='docker ps --filter status=running --format "{{.Names}}"'
           POLICIES='docker inspect -f "{{.HostConfig.RestartPolicy.Name}}" $(docker ps -q)'
           # Anchored, so it can't match the shell that runs it.
-          BUSY='if pgrep -x "rsync|dpkg|apt-get" >/dev/null || pgrep -f "^(sudo )?docker .*(build|up)( |\$)" >/dev/null; then echo yes; else echo no; fi'
+          BUSY='pgrep -x dockerd >/dev/null || exit 1; if pgrep -x "rsync|dpkg|apt-get" >/dev/null || pgrep -f "^(sudo )?docker .*(build|up)( |\$)" >/dev/null; then echo yes; else echo no; fi'
 
           # 1. Is a restart still pending? This is also the first connection, so it is
           #    where a wrong host key stops the job.
@@ -91,7 +91,7 @@ jobs:
           busy=$(remote "$BUSY") \
             || fail "could not check for a deploy or update under way. Nothing was done."
           [ "$busy" = no ] || fail "a deploy or package update is running. Nothing was done; dispatch again when it is finished."
-          before=$(remote "$RUNNING") || fail "could not list the containers. Nothing was done."
+          before=$(remote "$RUNNING" | LC_ALL=C sort) || fail "could not list the containers. Nothing was done."
           [ -n "$before" ] || fail "no containers are running, so something is already wrong. Nothing was done."
           policies=$(remote "$POLICIES") \
             || fail "could not read the containers' restart settings. Nothing was done."
@@ -104,13 +104,15 @@ jobs:
           echo "hosting-vps: restart pending, site healthy, $(wc -l <<< "$before") containers running"
 
           # 3. Restart. ssh often exits 255 because the server drops the connection, so the
-          #    new boot id decides whether it happened. Any other failure is a real one.
+          #    new boot id decides whether it happened, whatever the exit code. The deploy check
+          #    runs again in the same command, so nothing can start in between.
           in_window || fail "the approved window closed. Nothing was done."
           rc=0
-          remote 'if [ "$(id -u)" -eq 0 ]; then reboot; else sudo -n reboot; fi' || rc=$?
+          remote 'b=$('"$BUSY"') && [ "$b" = no ] || exit 75; if [ "$(id -u)" -eq 0 ]; then reboot; else sudo -n reboot; fi' || rc=$?
           case "$rc" in
             0|255) echo "hosting-vps: restart sent" ;;
-            *) fail "the restart command was refused (exit $rc). The server was not restarted." ;;
+            75) fail "a deploy or package update started just now. Nothing was done." ;;
+            *) echo "::warning::hosting-vps: the restart command returned $rc; checking whether it restarted anyway" ;;
           esac
 
           # 4. Wait up to 10 minutes for it to come back with a new boot id.
@@ -130,7 +132,7 @@ jobs:
           # 5. Wait up to 5 minutes for the same containers and a healthy site.
           end=$((SECONDS + 300)); missing=unknown
           while [ "$SECONDS" -lt "$end" ]; do
-            if after=$(remote "$RUNNING"); then
+            if after=$(remote "$RUNNING" | LC_ALL=C sort); then
               missing=$(LC_ALL=C comm -23 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | wc -l)
               if [ "$missing" -eq 0 ] && site_ok; then
                 echo "hosting-vps: all $(wc -l <<< "$before") containers running, $SITE healthy"
