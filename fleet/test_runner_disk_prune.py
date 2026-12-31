@@ -31,7 +31,7 @@ def between(start_marker, end_marker):
 
 
 def prune_function():
-    return between("prune_old_images() {", 'if [ "$before_pct" -lt "$THRESHOLD" ]; then')
+    return between("prune_old_images() {", 'if [ "$before_pct" -lt "$START" ]; then')
 
 
 def early_gate():
@@ -154,7 +154,7 @@ echo PRUNE_SURVIVED
         self.assertIn("image prune failed", result.stderr)
         self.assertIn("image prune -a --filter until=168h -f", calls)
 
-    def run_early_gate(self, *, host, event, dry="0", percent=84):
+    def run_early_gate(self, *, host, event, dry="0", percent=69):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             log = root / "commands.log"
@@ -189,40 +189,23 @@ avail() {{ df --output=avail -B1 / | awk 'NR==2 {{print $1}}'; }}
 S=""
 priv() {{ if [ -z "$S" ]; then "$@"; else $S "$@"; fi; }}
 {early_gate()}
+echo CLEANING
 """
             result = run_bash(script, env=env)
             calls = log.read_text().splitlines() if log.exists() else []
             return result, calls
 
-    def test_below_threshold_band_is_image_only_then_exits(self):
-        result, calls = self.run_early_gate(host="ovh-devops-001", event="schedule")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("image-prune check only", result.stdout)
-        self.assertIn("docker image prune -a --filter until=168h -f", calls)
-        for forbidden in ("journalctl", "apt-get", "find", "rm ", "du "):
-            self.assertFalse(any(call.startswith(forbidden) for call in calls), calls)
-
-    def test_below_threshold_manual_and_other_hosts_noop(self):
-        for kwargs in (
-            {"host": "ovh-devops-001", "event": "workflow_dispatch"},
-            {"host": "ovh-staging", "event": "schedule"},
-            {"host": "ovh-devops-001", "event": "schedule", "percent": 79},
-        ):
-            with self.subTest(**kwargs):
-                result, calls = self.run_early_gate(**kwargs)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("under threshold; nothing to do", result.stdout)
-                self.assertEqual(calls, [])
-
-    def test_manual_dry_run_can_preview_below_threshold(self):
-        result, calls = self.run_early_gate(
-            host="ovh-devops-001", event="workflow_dispatch", dry="1"
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("docker image ls -a --filter until=168h --no-trunc", calls)
-        self.assertFalse(any(call.startswith("docker image prune ") for call in calls), calls)
-        for forbidden in ("journalctl", "apt-get", "find", "rm ", "du "):
-            self.assertFalse(any(call.startswith(forbidden) for call in calls), calls)
+    def test_cleaning_starts_at_70_percent_on_every_host(self):
+        for host in ("ovh-devops-001", "ovh-staging", "hosting-vps"):
+            for dry in ("0", "1"):
+                for percent, cleans in ((69, False), (70, True), (84, True), (90, True)):
+                    with self.subTest(host=host, dry=dry, percent=percent):
+                        result, calls = self.run_early_gate(
+                            host=host, event="schedule", dry=dry, percent=percent
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual("CLEANING" in result.stdout, cleans, result.stdout)
+                        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

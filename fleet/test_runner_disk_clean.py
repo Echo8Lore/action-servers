@@ -16,6 +16,7 @@ import re
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -94,6 +95,66 @@ g=%s
                     self.assertIn("SURVIVED", result.stdout)
                     self.assertTrue(du_log.exists() and du_log.read_text(),
                                     f"the failing du shim was never invoked: {body}")
+
+    def run_chrome_step(self, root, dry="0"):
+        """Run the workflow's Chrome session step on real folders under root."""
+        text = textwrap.dedent(WORKFLOW.read_text())
+        step = text[text.index("# Chrome for Testing leaves one user-data dir"):]
+        step = step[:step.index("# System caches only as root")]
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "systemctl").write_text("#!/bin/bash\nprintf 'runner\\n\\nrunner\\n'\n")
+        (bin_dir / "getent").write_text(
+            "#!/bin/bash\n[ \"$*\" = 'passwd runner' ] || exit 2\n"
+            f"echo 'runner:x:1001:1001:Runner:{root}/runner:/bin/bash'\n"
+        )
+        for shim in bin_dir.iterdir():
+            shim.chmod(0o755)
+        script = f"""set -euo pipefail
+priv() {{ "$@"; }}
+DRY={dry}
+HOMES="{root}/ssh-user"
+{step}
+echo SURVIVED
+"""
+        env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        return subprocess.run(["bash", "-c", script], capture_output=True,
+                              text=True, env=env, timeout=30)
+
+    def make_home(self, home):
+        """Return (dead session, {everything that must survive}), all but `live` 20 days old."""
+        cache = home / ".cache"
+        chrome = cache / "google-chrome-for-testing-headless"
+        dead, live = chrome / "scoped_dir_dead", chrome / "scoped_dir_live"
+        keep = {live, chrome, cache / "ms-playwright" / "chromium-1", cache / "puppeteer" / "chrome",
+                cache / "pip" / "http", home / ".npm" / "_cacache", home / ".gradle"}
+        for folder in keep | {dead}:
+            folder.mkdir(parents=True, exist_ok=True)
+        old = time.time() - 20 * 86400
+        for folder in (keep | {dead}) - {live}:
+            os.utime(folder, (old, old))
+        return dead, keep
+
+    def test_dead_chrome_sessions_go_from_every_home_and_nothing_else_does(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            homes = [self.make_home(root / name) for name in ("runner", "ssh-user")]
+            result = self.run_chrome_step(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("SURVIVED", result.stdout)
+            for dead, keep in homes:
+                self.assertFalse(dead.exists(), f"{dead} was left behind")
+                for path in keep:
+                    self.assertTrue(path.exists(), f"{path} was removed")
+
+    def test_dry_run_reports_the_job_accounts_sessions_and_deletes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            dead, _ = self.make_home(root / "runner")
+            result = self.run_chrome_step(root, dry="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("chrome session dirs >6h: 1 entry(ies)", result.stdout)
+            self.assertTrue(dead.exists())
 
 
 if __name__ == "__main__":

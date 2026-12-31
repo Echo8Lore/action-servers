@@ -1,26 +1,26 @@
 name: Runner Disk Clean
 
-# OPS-267: clears regenerable runner cruft on fleet hosts whose disk is at/over the
-# inventory threshold. Runs daily on a schedule (OPS-300, operator ruling 2026-12-07)
-# and on demand (operator or EDI via gh); the Runner Health Monitor's disk alert clears
+# OPS-267: clears regenerable runner cruft on fleet hosts whose disk is 70% full or more
+# (OPS-348, owner ruling 2026-12-31). Runs daily on a schedule (OPS-300, operator ruling
+# 2026-12-07) and on demand (operator or EDI via gh); the Runner Health Monitor's disk alert clears
 # on its next run once usage drops below threshold.
 #
-# The daily schedule (OPS-300) is a safety net: it bounds how long an over-threshold host
-# stays over (about a day at most) without a human dispatch. It does NOT act below the
-# threshold, so runner-health still pages first. Normal file cleanup never acts below
-# the threshold. The sole exception is an image-only CI-2 check above 80% usage with
-# zero running containers: it performs no file cleanup and then exits. This workflow sends
-# no page of its own; a failed leg shows only as a failed run, and runner-health's disk
-# alert is the pager. GitHub schedules run in UTC, may start late, and are disabled
-# after 60 days with no repo activity (public repo). The leaks themselves are fixed at
-# the source in the CI workflows (WEAP-650).
+# Cleaning starts below the inventory's disk_threshold (85%), which is where runner-health
+# pages, so a filling host is cleaned before it alerts. A host still at or over
+# disk_threshold after the clean fails its leg. This workflow sends no page of its own;
+# a failed leg shows only as a failed run, and runner-health's disk alert is the pager.
+# GitHub schedules run in UTC, may start late, and are disabled after 60 days with no
+# repo activity (public repo). The leaks themselves are fixed at the source in the CI
+# workflows (WEAP-650).
 #
 # What it removes (regenerable only, nothing the runner cannot rebuild):
 #   - runner diagnostics logs (_diag/*.log) older than 3 days
 #   - tool-cache entries (_work/_tool/*) older than 14 days
 #   - Playwright browser installs (~/.cache/ms-playwright/*) older than 14 days
 #   - Chrome for Testing headless session dirs
-#     (~/.cache/google-chrome-for-testing-headless/*) unmodified for 6 hours
+#     (~/.cache/google-chrome-for-testing-headless/*) unmodified for 6 hours, also in the
+#     home of the account the runner services run as (OPS-348). Nothing else is removed
+#     from that home: running jobs use its browsers and package caches.
 #   - the npm (_cacache) and pip caches (fully regenerable)
 #   - journald + apt caches, only if the SSH user is root or has passwordless sudo
 # It NEVER touches: the actions-runner install, _work worktrees (live or stale --
@@ -41,7 +41,7 @@ name: Runner Disk Clean
 # fleet/known_hosts. No agent ever holds an SSH key (OPS-28/33 preserved).
 #
 # Inputs:
-#   only    - clean just this host id (empty = every host; under-threshold legs no-op)
+#   only    - clean just this host id (empty = every host; legs under 70% no-op)
 #   dry_run - print what would be freed without deleting
 
 on:
@@ -126,7 +126,8 @@ jobs:
           pct()   { df --output=pcent  / | awk 'NR==2 {gsub(/%/,""); print $1}'; }
           avail() { df --output=avail -B1 / | awk 'NR==2 {print $1}'; }
           before_pct=$(pct); before_avail=$(avail)
-          echo "before: ${before_pct}% used (threshold ${THRESHOLD}%)"
+          START=70   # OPS-348: clean from here, before runner-health pages at THRESHOLD
+          echo "before: ${before_pct}% used (cleans from ${START}%, fails from ${THRESHOLD}%)"
 
           # Privilege prefix for paths outside the SSH user's own home.
           S=""
@@ -163,15 +164,8 @@ jobs:
             fi
           }
 
-          if [ "$before_pct" -lt "$THRESHOLD" ]; then
-            # Below the normal cleanup threshold, CI-2 scheduled runs (and manual
-            # dry-run previews) may perform ONLY the image-prune check, then exit.
-            if [ "$HOST_ID" = "ovh-devops-001" ] && [ "$before_pct" -ge 80 ] && { [ "$EVENT_NAME" = "schedule" ] || [ "$DRY" = "1" ]; }; then
-              echo "below cleanup threshold; image-prune check only"
-              prune_old_images
-              exit 0
-            fi
-            echo "under threshold; nothing to do"
+          if [ "$before_pct" -lt "$START" ]; then
+            echo "under ${START}%; nothing to do"
             exit 0
           fi
 
@@ -234,19 +228,6 @@ jobs:
               done
             done
 
-            # Chrome for Testing leaves one user-data dir per headless launch and never
-            # removes it (OPS-382: 2,975 dirs, 28G on ovh-devops-001). A launch lives
-            # minutes, so a dir unmodified for 6 hours is dead; a running job's is not.
-            g="$h/.cache/google-chrome-for-testing-headless"
-            CNT3=$(priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -print 2>/dev/null | wc -l || true)
-            if [ "$CNT3" -gt 0 ]; then
-              SZ=$(priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -print0 2>/dev/null | xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1 || true)
-              echo "chrome session dirs >6h: ${CNT3} entry(ies), ${SZ} in $g"
-              if [ "$DRY" != "1" ]; then
-                priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -exec rm -rf -- {} + 2>/dev/null || true
-              fi
-            fi
-
             # npm and pip caches: fully regenerable.
             for c in "$h/.npm/_cacache" "$h/.cache/pip" "$h/.cache/yarn"; do
               if [ -e "$c" ]; then
@@ -257,6 +238,24 @@ jobs:
                 fi
               fi
             done
+          done
+
+          # Chrome for Testing leaves one user-data dir per headless launch and never
+          # removes it (OPS-382: 2,975 dirs, 28G on ovh-devops-001). A launch lives
+          # minutes, so a dir unmodified for 6 hours is dead; a running job's is not.
+          # Jobs run as the runner services' account, whose home holds no runner dir and
+          # so is not in HOMES (OPS-348). Only these dirs are removed from it.
+          JOB_HOMES=$(systemctl show -p User --value 'actions.runner.*' 2>/dev/null | sort -u | xargs -r getent passwd | cut -d: -f6 || true)
+          for h in $(printf '%s\n' $HOMES $JOB_HOMES | sort -u); do
+            g="$h/.cache/google-chrome-for-testing-headless"
+            CNT3=$(priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -print 2>/dev/null | wc -l || true)
+            if [ "$CNT3" -gt 0 ]; then
+              SZ=$(priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -print0 2>/dev/null | priv xargs -0 -r du -sch 2>/dev/null | tail -1 | cut -f1 || true)
+              echo "chrome session dirs >6h: ${CNT3} entry(ies), ${SZ} in $g"
+              if [ "$DRY" != "1" ]; then
+                priv find "$g" -maxdepth 1 -mindepth 1 -mmin +360 -exec rm -rf -- {} + 2>/dev/null || true
+              fi
+            fi
           done
 
           # System caches only as root or with passwordless sudo.
