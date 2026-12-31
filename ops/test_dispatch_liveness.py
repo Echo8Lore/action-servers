@@ -260,6 +260,7 @@ class Check(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             message = pathlib.Path(d) / "critical"
             routine = pathlib.Path(d) / "routine"
+            routine_keys = pathlib.Path(d) / "routine-keys"
             keys = pathlib.Path(d) / "keys"
             schedule = pathlib.Path(d) / "schedule"
             schedule.write_text(SCHEDULE)
@@ -274,13 +275,19 @@ class Check(unittest.TestCase):
                 rc = dl.main([
                     "check", "--schedule", str(schedule), "--repo", "o/r",
                     "--message", str(message), "--routine-message", str(routine),
-                    "--keys", str(keys),
+                    "--routine-keys", str(routine_keys), "--keys", str(keys),
                 ])
             self.assertEqual(rc, 0)
             self.assertIn("WARNING", message.read_text())
             self.assertNotIn("NOTICE", message.read_text())
             self.assertIn("NOTICE", routine.read_text())
             self.assertNotIn("WARNING", routine.read_text())
+            self.assertEqual(keys.read_text().splitlines(), [
+                "scheduler:WARNING:queue-watchdog.yml:a,b",
+            ])
+            self.assertEqual(routine_keys.read_text().splitlines(), [
+                "scheduler:NOTICE:runner-health.yml:b",
+            ])
 
     def test_main_writes_the_message(self):
         with tempfile.TemporaryDirectory() as d:
