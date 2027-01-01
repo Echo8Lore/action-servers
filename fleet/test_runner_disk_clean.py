@@ -156,6 +156,27 @@ echo SURVIVED
             self.assertIn("chrome session dirs >6h: 1 entry(ies)", result.stdout)
             self.assertTrue(dead.exists())
 
+    def test_the_reported_size_covers_a_list_too_long_for_one_xargs_call(self):
+        # 3,463 folders were once reported as "0", and 36 GB as 1.2 GB (OPS-348).
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            chrome = root / "runner" / ".cache" / "google-chrome-for-testing-headless"
+            old = time.time() - 86400
+            for i in range(3000):
+                folder = chrome / f"scoped_dir_{i:0>60}"
+                folder.mkdir(parents=True)
+                (folder / "f").write_bytes(b"x" * 8192)
+                os.utime(folder, (old, old))
+            want = int(subprocess.run(["du", "-sm", str(chrome)], capture_output=True, text=True).stdout.split()[0])
+            result = self.run_chrome_step(root, dry="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            got = re.search(r"3000 entry\(ies\), (\d+)M in", result.stdout)
+            self.assertIsNotNone(got, result.stdout)
+            self.assertAlmostEqual(int(got.group(1)), want, delta=2)
+
+    def test_no_size_is_measured_through_xargs(self):
+        self.assertEqual(re.findall(r"xargs[^|\n]* du -.*", WORKFLOW.read_text()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
