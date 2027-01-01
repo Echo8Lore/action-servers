@@ -126,9 +126,10 @@ EDI's steps, for one host at a time:
    ```
 2. **Ask Caleb.** Only when the check says "safe to restart now". Name the host, say what
    goes down while it restarts, and wait for his yes.
-3. **Restart**, straight after his yes, with today's date in Chicago:
+3. **Restart**, straight after his yes. Type the date of that yes (Chicago) yourself; never
+   have a command fill it in, or a saved or scheduled copy would pass on any day:
    ```bash
-   gh workflow run restart-server.yml -R Echo8Lore/action-servers --ref main -f host=ovh-devops-001 -f mode=restart -f confirm="ovh-devops-001 $(TZ=America/Chicago date +%F)"
+   gh workflow run restart-server.yml -R Echo8Lore/action-servers --ref main -f host=ovh-devops-001 -f mode=restart -f confirm="ovh-devops-001 2027-01-31"
    ```
 4. **Watch the run to its end**, then post its result and Caleb's words on OPS-52.
    - "Nothing was done": safe to start again from step 1 once the cause is gone.

@@ -38,6 +38,9 @@ INVENTORY = {
 LOCAL = {
     "ssh": r'''#!/bin/bash
 cmd="${@: -1}"; echo "$cmd" >> "$ST/calls"
+if [ -e "$ST/slow" ] && [ -e "$ST/reboots" ]; then   # still up, with the old boot id, for two polls
+  n=$(cat "$ST/slow"); if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$ST/slow"; echo old; exit 0; fi
+fi
 if [ -e "$ST/keybad" ]; then echo "Host key verification failed. 203.0.113.9" >&2; exit 255; fi
 if [ -e "$ST/sshdown" ]; then echo "connect to 203.0.113.9: refused" >&2; exit 255; fi
 if [ -e "$ST/down" ]; then
@@ -61,8 +64,11 @@ if [ "$2" = --paginate ]; then
   esac
 else
   case "$2" in
-    *deploy-production.yml/runs\?status=queued*) if [ -e "$ST/deploying" ]; then echo 1; else echo 0; fi ;;
-    *deploy-production.yml/runs\?status=*) echo 0 ;;
+    *deploy-production.yml/runs\?status=*)
+      # deploy holds the run's status; "moving" starts a queued run once anything was asked.
+      s=${2#*status=}; s=${s%%&*}
+      if [ "$s" = "$(cat "$ST/deploy" 2>/dev/null)" ]; then echo 1; else echo 0; fi
+      if [ -e "$ST/moving" ]; then echo in_progress > "$ST/deploy"; fi ;;
     *) exit 1 ;;
   esac
 fi
@@ -81,7 +87,9 @@ REMOTE = {
     "docker": r'''#!/bin/sh
 [ -e "$ST/nodocker" ] && exit 1
 case "$1 $2" in
-  "ps --filter") cat "$ST/names" ;;
+  "ps --filter") cat "$ST/names"
+    # crash: the second look after the restart finds a container gone.
+    if [ -e "$ST/crash" ] && grep -q new "$ST/boot"; then echo app > "$ST/names"; fi ;;
   "ps -q") sed 's/.*/id/' "$ST/names" ;;
   "inspect -f") cat "$ST/policies" ;;
 esac
@@ -97,7 +105,11 @@ done
     "pgrep": r'''#!/bin/sh
 [ -e "$ST/nopgrep" ] && exit 2
 [ "$1" = -u ] && exit 0
-[ -e "$ST/busy" ] && exit 0
+# $ST/procs holds "name<TAB>command line": the script's own patterns decide what matches.
+case "$1" in
+  -x) cut -f1 "$ST/procs" | grep -qxE "$2" && exit 0 ;;
+  -f) cut -f2 "$ST/procs" | grep -qE "$2" && exit 0 ;;
+esac
 if [ -e "$ST/busy-late" ]; then
   if [ -e "$ST/asked" ]; then exit 0; fi
   [ "$1" = -f ] && touch "$ST/asked"
@@ -129,6 +141,7 @@ class Base(unittest.TestCase):
         self.st.mkdir()
         (self.st / "boot").write_text("old\n")
         (self.st / "flag").touch()
+        (self.st / "procs").write_text("systemd\t/sbin/init\n")
         (self.st / "names").write_text("nginx\napp\n")
         (self.st / "policies").write_text("always\nunless-stopped\n")
         (self.tmp / "inventory.json").write_text(json.dumps(INVENTORY))
@@ -189,6 +202,14 @@ class Restart(Base):
         self.assertEqual(self.run_it("hosting-vps", "keepflag"), 0, self.out)
         self.assertIn("Restart still needed: yes.", self.out)
 
+    def test_slow_shutdown_is_not_a_failure(self):
+        (self.st / "slow").write_text("2")
+        self.assertEqual(self.run_it("hosting-vps"), 0, self.out)
+        self.assertEqual(self.reboots, 1)
+
+    def test_crash_after_looking_healthy(self):
+        self.failed_after("hosting-vps", "crash", why="containers missing")
+
     def test_never_comes_back(self):
         self.failed_after("hosting-vps", "gone", why="did not come back over SSH")
 
@@ -241,7 +262,7 @@ class Refuse(Base):
     def test_both_kinds_of_host(self):
         for host in ("ovh-devops-001", "hosting-vps"):
             for state, why in (("keybad", "HOST KEY VERIFICATION FAILED"), ("sshdown", "could not connect"),
-                               ("nosudo", "may not restart"), ("busy", "is running"),
+                               ("nosudo", "may not restart"),
                                ("busy-late", "started just now"), ("nopgrep", "could not check whether it is busy"),
                                ("ghdown", "from GitHub")):
                 with self.subTest(host=host, state=state):
@@ -256,10 +277,39 @@ class Refuse(Base):
 
     def test_live_site(self):
         for state, why in (("sitedown", "not healthy before"), ("dbdown", "not healthy before"),
-                           ("deploying", "a deploy is running or waiting"), ("nodocker", "could not list the containers")):
+                           ("nodocker", "could not list the containers")):
             with self.subTest(state=state):
                 self.setUp()
                 self.refused("hosting-vps", state, why=why)
+
+    def test_deploy(self):
+        for status in ("requested", "waiting", "pending", "queued", "in_progress"):
+            with self.subTest(status=status):
+                self.setUp()
+                (self.st / "deploy").write_text(status)
+                self.refused("hosting-vps", why="a deploy is running or waiting")
+        self.setUp()
+        (self.st / "deploy").write_text("queued")
+        self.refused("hosting-vps", "moving", why="a deploy is running or waiting")
+
+    def test_what_counts_as_busy(self):
+        busy = ["Runner.Worker\t/r/bin/Runner.Worker spawnclient 1 2", "rsync\trsync --server", "dpkg\t/usr/bin/dpkg",
+                "apt\tapt upgrade", "apt-get\tapt-get install x", "sudo\tsudo docker compose build app",
+                "docker\tdocker compose up -d", "docker\t/usr/bin/docker build .",
+                "docker-compose\t/usr/libexec/docker/cli-plugins/docker-compose compose up -d",
+                "unattended-upgr\t/usr/bin/python3 /usr/bin/unattended-upgrade"]
+        for proc in busy:
+            with self.subTest(busy=proc):
+                self.setUp()
+                (self.st / "procs").write_text(proc + "\n")
+                self.refused("hosting-vps", why="is running")
+        self.setUp()
+        (self.st / "procs").write_text(
+            "Runner.Listener\t/r/bin/Runner.Listener run\ndockerd\t/usr/bin/dockerd -H fd://\ndocker\tdocker logs -f app\n"
+            "unattended-upgr\t/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal\n"
+            "sh\tsh -c pgrep docker compose up -d\n")
+        self.assertEqual(self.run_it("hosting-vps", mode="check"), 0, self.out)
+        self.assertIn("safe to restart now", self.out)
 
     def test_containers(self):
         (self.st / "names").write_text("")
@@ -281,7 +331,8 @@ class Check(Base):
                     self.assertNotRegex(call, r"(then|-n) reboot")
 
     def test_check_refuses_like_restart(self):
-        self.refused("hosting-vps", "busy", mode="check", confirm="", why="is running")
+        (self.st / "procs").write_text("dpkg\t/usr/bin/dpkg --unpack x.deb\n")
+        self.refused("hosting-vps", mode="check", confirm="", why="is running")
 
 
 class Workflow(unittest.TestCase):

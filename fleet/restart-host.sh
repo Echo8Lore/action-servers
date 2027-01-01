@@ -75,8 +75,9 @@ MAY='if [ "$(id -u)" -eq 0 ] || sudo -n -l reboot >/dev/null 2>&1; then echo yes
 CONTAINERS='docker ps --filter status=running --format "{{.Names}}"'
 POLICIES='docker inspect -f "{{.HostConfig.RestartPolicy.Name}}" $(docker ps -q)'
 # A job, deploy, image build or package update. The first pgrep proves that pgrep works and
-# can see root's processes; the docker pattern is anchored so it can't match its own shell.
-BUSY='pgrep -u root -x systemd >/dev/null || exit 1; if pgrep -x "Runner.Worker|rsync|dpkg|apt-get" >/dev/null || pgrep -f "^(sudo )?docker .*(build|up)( |\$)" >/dev/null; then echo yes; else echo no; fi'
+# can see root's processes; the -f patterns are anchored so they can't match their own shell.
+# unattended-upgrade runs dpkg in many short steps, so between two of them only it shows.
+BUSY='pgrep -u root -x systemd >/dev/null || exit 1; if pgrep -x "Runner.Worker|rsync|dpkg|apt|apt-get" >/dev/null || pgrep -f "^(sudo )?([^ ]*/)?docker(-compose)? .*(build|up)( |\$)|^[^ ]*python3 [^ ]*/unattended-upgrade( |\$)" >/dev/null; then echo yes; else echo no; fi'
 
 # runners_are <idle|online>: every inventory runner of this host is online (and not busy).
 # 0 yes, 1 no (the reason in WHY), 2 GitHub did not answer.
@@ -93,10 +94,11 @@ runners_are() {
     esac
   done <<< "$RUNNERS"
 }
-# 0 no deploy is running or waiting, 1 one is, 2 GitHub did not answer.
+# 0 no deploy is running or waiting, 1 one is, 2 GitHub did not answer. In the order a run
+# moves through them, so one that moves on between two calls is still seen.
 no_deploy() {
   local status n
-  for status in in_progress queued waiting pending requested; do
+  for status in requested waiting pending queued in_progress; do
     n=$(gh api "$DEPLOYS?status=$status&per_page=1" --jq .total_count 2> /dev/null) || return 2
     [[ "$n" =~ ^[0-9]+$ ]] || return 2
     [ "$n" -eq 0 ] || return 1
@@ -154,7 +156,7 @@ fi
 # drops the connection, so the new boot id decides whether it happened, not the exit code.
 touch "$RUNNER_TEMP/restart-sent"; SENT=1
 rc=0
-remote 'b=$('"$BUSY"') && [ "$b" = no ] || exit 75; if [ "$(id -u)" -eq 0 ]; then reboot; else sudo -n reboot; fi' || rc=$?
+remote 'b=$('"$BUSY"') && [ "$b" = no ] || exit 75; if [ "$(id -u)" -eq 0 ]; then reboot; else sudo -n reboot; fi' > /dev/null || rc=$?
 if [ "$rc" -eq 75 ]; then
   rm -f "$RUNNER_TEMP/restart-sent"; SENT=""
   fail "a job, deploy or package update started just now. Try again when it has finished."
