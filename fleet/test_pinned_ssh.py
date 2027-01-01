@@ -99,6 +99,7 @@ class RealSshd(unittest.TestCase):
 
 class FleetSshWiring(unittest.TestCase):
     CALLERS = {
+        "restart-host.sh": HERE / "restart-host.sh",
         "runner-health.yml": WORKFLOWS / "runner-health.yml",
         "runner-restart.yml": WORKFLOWS / "runner-restart.yml",
         "runner-disk-clean.yml": WORKFLOWS / "runner-disk-clean.yml",

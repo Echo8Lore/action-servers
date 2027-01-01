@@ -1,0 +1,87 @@
+name: Restart Server
+
+# Check, and when asked restart, ONE fleet host (OPS-384; docs/RUNBOOK.md, "Restart a
+# server"). Manual only, and it must stay that way: "Page only" (OPS-52) means nothing
+# restarts a server by itself. EDI dispatches mode=restart only after Caleb's own yes, in
+# that conversation, for that one host. The default mode only reads.
+#
+# What this file enforces: one host per run, main only, a confirm text with today's date,
+# no re-runs, and every check in fleet/restart-host.sh. What it can't prove: that the yes
+# came from Caleb, because EDI dispatches from Caleb's own GitHub account (see the runbook).
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: 'The one server'
+        required: true
+        type: choice
+        options: [ovh-staging, ovh-devops-001, hosting-vps]
+      mode:
+        description: 'check only reads; restart needs Caleb''s yes first'
+        required: true
+        default: check
+        type: choice
+        options: [check, restart]
+      confirm:
+        description: 'For restart: the host and today''s date in Chicago, e.g. "ovh-staging 2027-01-31"'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+# One server at a time, whichever it is.
+concurrency:
+  group: restart-server
+  cancel-in-progress: false
+
+jobs:
+  restart-server:
+    name: ${{ inputs.mode }} ${{ inputs.host }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            fleet
+            ops
+          persist-credentials: false
+
+      - name: Read the inventory
+        id: inv
+        env:
+          HOST_ID: ${{ inputs.host }}
+        run: |
+          set -euo pipefail
+          yq -o=json '.' fleet/inventory.yml > "$RUNNER_TEMP/inventory.json"
+          echo "prefix=$(jq -er --arg h "$HOST_ID" '.hosts[] | select(.id == $h) | .ssh_secret_prefix' "$RUNNER_TEMP/inventory.json")" >> "$GITHUB_OUTPUT"
+
+      - name: ${{ inputs.mode }} ${{ inputs.host }}
+        env:
+          HOST_ID: ${{ inputs.host }}
+          MODE: ${{ inputs.mode }}
+          CONFIRM: ${{ inputs.confirm }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SSH_HOST: ${{ secrets[format('{0}_VPS_HOST', steps.inv.outputs.prefix)] }}
+          SSH_USER: ${{ secrets[format('{0}_VPS_USERNAME', steps.inv.outputs.prefix)] }}
+          SSH_KEY: ${{ secrets[format('{0}_VPS_SSH_KEY', steps.inv.outputs.prefix)] }}
+          GH_TOKEN: ${{ secrets.RUNNER_HEALTH_PAT }}
+        run: INVENTORY="$RUNNER_TEMP/inventory.json" bash fleet/restart-host.sh
+
+      # Only once a restart was sent: a refusal changed nothing, and whoever dispatched it
+      # is watching the run.
+      - name: Telegram alert if a restart did not end well
+        if: ${{ failure() || cancelled() }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HOST_ID: ${{ inputs.host }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -e "$RUNNER_TEMP/restart-sent" ] || exit 0
+          printf '%s\n%s\n' "CRITICAL - ${HOST_ID} was sent a restart and is not confirmed healthy. Do not send another; check the server and this run:" "$RUN_URL" \
+            | bash ops/notify-telegram.sh
