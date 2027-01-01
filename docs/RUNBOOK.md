@@ -107,10 +107,47 @@ The runners keep running the old libraries until they restart. Pick them up deli
   (runner-restart.yml does not check `busy`; a restart kills a running job).
 - **Reboot when `/var/run/reboot-required` exists** (kernel or libc upgrades;
   `/var/run/reboot-required.pkgs` says which). Fleet Inventory's "Reboot required"
-  column shows it. Reboot one CI box at a time, when its runners are idle, so the other
+  column shows it. Use **Restart a server** below, one CI box at a time so the other
   box keeps the queue moving; the runner units are enabled and come back on boot.
   Unattended-upgrades never reboots on its own (`Unattended-Upgrade::Automatic-Reboot`
   is unset, default false).
+
+### Restart a server
+Nothing restarts a server by itself ("Page only", OPS-52). **Restart Server**
+(`restart-server.yml`, OPS-384) restarts one host, and only when it is dispatched. Every
+restart needs Caleb's own yes, in that conversation, for that one host. A yes for one
+host, for an earlier day or in a scheduled job is not a yes for this one.
+
+EDI's steps, for one host at a time:
+
+1. **Check.** This only reads, so it needs no yes:
+   ```bash
+   gh workflow run restart-server.yml -R Echo8Lore/action-servers --ref main -f host=ovh-devops-001 -f mode=check
+   ```
+2. **Ask Caleb.** Only when the check says "safe to restart now". Name the host, say what
+   goes down while it restarts, and wait for his yes.
+3. **Restart**, straight after his yes. Type the date of that yes (Chicago) yourself; never
+   have a command fill it in, or a saved or scheduled copy would pass on any day:
+   ```bash
+   gh workflow run restart-server.yml -R Echo8Lore/action-servers --ref main -f host=ovh-devops-001 -f mode=restart -f confirm="ovh-devops-001 2027-01-31"
+   ```
+4. **Watch the run to its end**, then post its result and Caleb's words on OPS-52.
+   - "Nothing was done": safe to start again from step 1 once the cause is gone.
+   - "do not send another": the restart was sent. Don't dispatch again, whatever the
+     result. Check the host and tell Caleb at once.
+
+With several hosts to do, restart a CI box first and hosting-vps (the live site) last,
+each only once the one before it is healthy, and each with its own yes.
+
+It refuses, and restarts nothing, when no restart is pending, when a job, deploy, image
+build or package update is running, when a runner, a container or the site is unhealthy
+beforehand, or when any of that can't be read. Afterwards it needs a new boot id and, for
+a minute, every inventory runner online (CI boxes) or the same containers and a healthy
+site (hosting-vps). Otherwise it fails and sends a Telegram alert.
+
+**What it can't prove:** that the yes was Caleb's. EDI dispatches from Caleb's own GitHub
+account (run 52408539787), so a GitHub approval step would accept EDI's approval as his.
+That needs EDI to have its own account first.
 
 ### Add a runner
 Use `runners/register-runner.sh` (see ONBOARDING.md). Update `fleet/inventory.yml`.
